@@ -15,9 +15,12 @@ services:
     networks:
       - listmonk
     read_only: true
+    tmpfs:
+      # Private scratch space for uploaded import files (up to 2 x 50 MB).
+      - /tmp:size=110m,mode=1777
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 256m
+    mem_limit: 384m  # includes the /tmp upload space
 
 networks:
   listmonk:

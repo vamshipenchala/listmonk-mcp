@@ -64,7 +64,7 @@ chat; the worst a bug there could do is pause or unschedule a campaign.
 *Known limit:* if Claude can drive your own browser (e.g. a browser extension),
 it could click from your IP. The server can't tell those apart.
 
-There is also no delete, no bulk import, and no raw SQL.
+There is also no delete and no raw SQL, and bulk import can only subscribe.
 
 **Responses are labelled as untrusted.** Subscriber names, campaign bodies and
 bounce payloads are text written by strangers. Every read result is wrapped with
@@ -81,6 +81,30 @@ addresses (a strict pattern that admits no quotes, commas or wildcards, so no
 SQL can ride along), reports addresses that weren't found, and records each
 person's lists first — because listmonk's blocklist also unsubscribes them from
 every list, and unblocking doesn't undo that.
+
+**Imports can only add, never remove.** `import_subscribers` takes up to
+5,000 rows per call, builds the CSV itself and always uses listmonk's
+*subscribe* mode (never *blocklist*), into exactly the lists named in the call.
+Rows with an empty or invalid email are skipped and counted. One listmonk
+detail mattered here: its `overwrite` flag also rewrites existing *subscription
+statuses*, which would quietly re-confirm people who had unsubscribed. The tool
+never sets it; its own `overwrite` maps to listmonk's narrower
+`overwrite_userinfo` (names and attributes only), so an unsubscribe always
+survives an import. listmonk runs one import at a time; a second request gets a
+clear "busy, try again" instead of a raw error.
+
+**Big lists travel as files, not tool calls.** A 100K-row list is too large to
+pass through a model's tool call, so `create_import_upload` returns a one-time
+HTTPS link instead: a random token, valid for 30 minutes, accepting a single
+`PUT` of a CSV or ZIP up to 50 MB. The target lists and overwrite setting are
+fixed when the link is created; nothing in the upload can change them. The
+server streams the file to a private in-memory folder (never into memory as a
+whole), refuses anything that isn't a CSV with an `email` column or a ZIP
+containing one (including ZIP bombs), and serves no reads — the route answers
+`PUT` only, so there is nothing to list or download. `import_uploaded_file`
+then hands it to listmonk with the same subscribe-only settings and deletes it.
+nginx raises the body limit to 50 MB for `/upload/` alone; every other path
+keeps the default.
 
 **Test sends can't become a mailer.** listmonk's test endpoint sends whatever
 subject and body it's handed, to any existing subscriber. `send_test` takes no
@@ -126,6 +150,8 @@ TLS is via Let's Encrypt with automatic renewal.
 | | `add_matching_to_list` *(≤500, reminder lists only)* | |
 | | `blocklist_emails` *(≤50 exact addresses)* | |
 | | `send_test` *(saved campaign → configured test address only)* | |
+| `get_import_status` | `import_subscribers` *(≤5,000 rows, subscribe-only)* | |
+| | `create_import_upload`, `import_uploaded_file` *(CSV/ZIP ≤50 MB via one-time link)* | |
 
 ## Running it
 
@@ -153,7 +179,7 @@ sudo certbot --nginx -d <your-host>
 uv run pytest -q
 ```
 
-96 tests, no network needed. A fake listmonk records every call, so the tests
+149 tests, no network needed. A fake listmonk records every call, so the tests
 prove *which credential* made each request and that nothing is written before
 approval. They cover: no tool can send or schedule (and the refusal reason
 reaches Claude); only pause/unschedule ever load the send credential, and every
@@ -162,7 +188,11 @@ credential; the approval page escapes content and writes nothing; approval
 executes exactly once; expired, unknown, unconfirmed and already-used links do
 nothing; any edit after the request voids it; schedule times that have passed
 are refused; listmonk errors are shown, not retried; updates resend every field
-(listmonk's PUT replaces the campaign); plus token parsing, untrusted-data
+(listmonk's PUT replaces the campaign); imports are subscribe-only, go only
+to the named lists, skip bad rows, refuse when busy and never rewrite
+subscription statuses; upload links are single-use, expiring, PUT-only and
+can't change the target lists, and refuse oversized, non-CSV and ZIP-bomb
+files; plus token parsing, untrusted-data
 labelling and HTTP-mode startup checks.
 
 ## Secret guard

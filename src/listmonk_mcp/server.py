@@ -17,14 +17,18 @@ Deliberately absent: deleting anything, bulk import, and arbitrary SQL.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -37,8 +41,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
-from starlette.responses import HTMLResponse
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 BASE_URL = os.environ.get(
@@ -694,6 +698,386 @@ def blocklist_emails(emails: list[str]) -> dict:
         "not_found": [e for e in wanted if e not in by_email],
         "note": "Blocklisted addresses were unsubscribed from every list shown. "
                 "Unblocking does not resubscribe them.",
+    }
+
+
+# --- Bulk import ---------------------------------------------------------------
+
+IMPORT_ROW_CAP = 5000
+# Comfortably below the 20-25 MB proxy limits; 5,000 ordinary rows are ~1 MB.
+IMPORT_MAX_CSV_BYTES = 10 * 1024 * 1024
+_IMPORT_BUSY = frozenset({"importing", "stopping"})
+_BUSY_MESSAGE = "listmonk is busy with another import (it runs one at a time). Try again in a minute; check progress with get_import_status."
+
+
+def _import_params(list_ids: list[int], overwrite: bool) -> dict[str, Any]:
+    """Params for POST /api/import/subscribers. Fixed except lists and overwrite.
+
+    listmonk's own `overwrite` flag also rewrites existing subscription
+    statuses -- it would set people who UNSUBSCRIBED from a list back to
+    confirmed. So it is always false; the tool's `overwrite` maps only to
+    `overwrite_userinfo` (name and attributes), and subscription statuses of
+    existing members are never touched.
+    """
+    return {
+        "mode": "subscribe",  # never "blocklist"
+        "subscription_status": "confirmed",
+        "delim": ",",
+        "lists": list_ids,
+        "overwrite": False,
+        "overwrite_userinfo": bool(overwrite),
+        "overwrite_subscription_status": False,
+    }
+
+
+@mcp.tool()
+def import_subscribers(list_ids: list[int], rows: list[dict[str, Any]], overwrite: bool = False) -> dict:
+    """Bulk-import up to 5,000 subscribers into the named list(s), as confirmed.
+
+    Each row: {"email": ..., "name": optional, "attribs": optional object}.
+    Rows with an empty or invalid email, or non-object attribs, are skipped
+    and counted; repeated emails are imported once. A blank name is filled in
+    by listmonk from the email address.
+
+    New people are subscribed (confirmed) to exactly `list_ids`. Existing
+    subscribers are added to those lists too, but their existing
+    subscriptions are left as they are -- someone who unsubscribed stays
+    unsubscribed, and blocklisted people stay blocklisted. `overwrite=True`
+    also replaces existing subscribers' names and attributes.
+
+    The import runs in the background in listmonk: follow it with
+    get_import_status. Only one import runs at a time.
+    """
+    wanted_lists = sorted({int(i) for i in list_ids})
+    if not wanted_lists:
+        raise ToolError("Name at least one list in list_ids.")
+    if len(rows) > IMPORT_ROW_CAP:
+        raise ToolError(f"{len(rows)} rows given; the cap is {IMPORT_ROW_CAP} per call. Split the import.")
+
+    # Every list must exist; the 404 surfaces as a ToolError before anything is sent.
+    list_names = {i: str(_request("GET", f"/api/lists/{i}").get("name", "")) for i in wanted_lists}
+
+    valid: list[tuple[str, str, dict]] = []
+    seen: set[str] = set()
+    invalid_examples: list[str] = []
+    skipped_invalid = skipped_duplicate = 0
+    for row in rows:
+        email = str((row or {}).get("email") or "").strip() if isinstance(row, dict) else ""
+        attribs = row.get("attribs") if isinstance(row, dict) else None
+        if not _EXACT_EMAIL.match(email) or (attribs is not None and not isinstance(attribs, dict)):
+            skipped_invalid += 1
+            if len(invalid_examples) < 10:
+                invalid_examples.append(email or "(empty)")
+            continue
+        key = email.lower()
+        if key in seen:
+            skipped_duplicate += 1
+            continue
+        seen.add(key)
+        valid.append((email, str(row.get("name") or "").strip(), attribs or {}))
+
+    skipped = {"invalid_email_or_attribs": skipped_invalid, "duplicate_email": skipped_duplicate,
+               "invalid_examples": invalid_examples}
+    lists_out = [{"id": i, "name": n} for i, n in list_names.items()]
+    if not valid:
+        return {"started": False, "rows_sent": 0, "skipped": skipped, "lists": lists_out,
+                "note": "No valid rows; nothing was imported."}
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["email", "name", "attributes"])
+    for email, name, attribs in valid:
+        writer.writerow([email, name, json.dumps(attribs, ensure_ascii=False)])
+    body = buf.getvalue().encode("utf-8")
+    if len(body) > IMPORT_MAX_CSV_BYTES:
+        raise ToolError(
+            f"The CSV would be {len(body) / 1048576:.1f} MB; the cap is "
+            f"{IMPORT_MAX_CSV_BYTES // 1048576} MB per call. Send fewer rows or smaller attribs."
+        )
+
+    if _request("GET", "/api/import/subscribers").get("status") in _IMPORT_BUSY:
+        raise ToolError(_BUSY_MESSAGE)
+    try:
+        status = _request(
+            "POST", "/api/import/subscribers",
+            data={"params": json.dumps(_import_params(wanted_lists, overwrite))},
+            files={"file": ("mcp-import.csv", body, "text/csv")},
+        )
+    except ToolError as exc:
+        if "already running" in str(exc).lower():  # lost a race with another import
+            raise ToolError(_BUSY_MESSAGE) from exc
+        raise
+    return {
+        "started": True,
+        "rows_sent": len(valid),
+        "skipped": skipped,
+        "lists": lists_out,
+        "overwrite_names_and_attribs": bool(overwrite),
+        "import_status": status,
+        "note": "Running in the background. Call get_import_status for the final count and errors.",
+    }
+
+
+@mcp.tool()
+def get_import_status() -> dict:
+    """Progress of the current or last subscriber import: status, imported, total, errors."""
+    status = _request("GET", "/api/import/subscribers") or {}
+    logs = _request("GET", "/api/import/subscribers/logs") or ""
+    lines = [l.strip() for l in str(logs).splitlines() if l.strip()]
+    errors = [l for l in lines if re.search(r"skipping|error|invalid|fail", l, re.I)]
+    return _untrusted({
+        "status": status.get("status"),  # none | importing | stopping | finished | failed
+        "file": status.get("name"),
+        "imported": status.get("imported"),
+        "total": status.get("total"),
+        "errors": errors[-50:],
+        "error_count": len(errors),
+        "log_tail": lines[-10:],
+    })
+
+
+# --- File import (large lists) -------------------------------------------------
+# Rows never pass through a tool call: create_import_upload hands out a one-time
+# PUT URL, the file is streamed to a private temp folder, and
+# import_uploaded_file sends it to listmonk with the lists fixed at creation.
+
+UPLOAD_TTL_SECONDS = 30 * 60
+UPLOAD_MAX_BYTES = 50 * 1024 * 1024
+UPLOAD_MAX_STORED = 2  # files waiting to be imported at once (tmpfs is small)
+ZIP_MAX_UNCOMPRESSED = 500 * 1024 * 1024  # zip-bomb guard
+UPLOAD_DIR = Path(os.environ.get("MCP_UPLOAD_DIR", Path(tempfile.gettempdir()) / "listmonk-mcp-uploads"))
+
+
+@dataclass
+class PendingUpload:
+    list_ids: list[int]
+    overwrite: bool
+    expires_at: float
+    state: str = "waiting"  # waiting -> receiving -> uploaded -> importing -> done
+    path: Path | None = None
+    kind: str = ""  # csv | zip
+    size: int = 0
+
+
+_uploads: dict[str, PendingUpload] = {}
+_uploads_lock = threading.Lock()
+
+
+def _discard(upload: PendingUpload) -> None:
+    if upload.path is not None:
+        upload.path.unlink(missing_ok=True)
+        upload.path = None
+
+
+def _sweep_uploads() -> None:
+    """Forget expired tokens and delete their files. Call with the lock held."""
+    now = time.time()
+    for token in [t for t, u in _uploads.items() if u.expires_at < now and u.state != "importing"]:
+        _discard(_uploads.pop(token))
+
+
+@mcp.tool()
+def create_import_upload(list_ids: list[int], overwrite: bool = False) -> dict:
+    """Get a one-time URL for uploading a large subscriber file (CSV or ZIP, up to 50 MB).
+
+    Use this instead of import_subscribers for big lists. The file must be a
+    CSV with an `email` column (optional `name`, and `attributes` as JSON),
+    or a ZIP containing one. The lists and the overwrite setting are fixed
+    now and cannot be changed by the upload. The URL accepts one PUT within
+    30 minutes. After the upload, call import_uploaded_file with the token.
+    Importing only subscribes; existing unsubscribes and blocklists are kept.
+    """
+    public_host = os.environ.get("MCP_PUBLIC_HOST", "").strip()
+    if not public_host:
+        raise ToolError("File uploads need the remote deployment. Locally, use import_subscribers.")
+    wanted = sorted({int(i) for i in list_ids})
+    if not wanted:
+        raise ToolError("Name at least one list in list_ids.")
+    names = {i: str(_request("GET", f"/api/lists/{i}").get("name", "")) for i in wanted}
+
+    token = secrets.token_urlsafe(32)
+    with _uploads_lock:
+        _sweep_uploads()
+        _uploads[token] = PendingUpload(list_ids=wanted, overwrite=bool(overwrite),
+                                        expires_at=time.time() + UPLOAD_TTL_SECONDS)
+    url = f"https://{public_host}/upload/{token}"
+    return {
+        "upload_url": url,
+        "token": token,
+        "method": "PUT",
+        "max_size_mb": UPLOAD_MAX_BYTES // (1024 * 1024),
+        "expires_in_minutes": UPLOAD_TTL_SECONDS // 60,
+        "lists": [{"id": i, "name": n} for i, n in names.items()],
+        "overwrite_names_and_attribs": bool(overwrite),
+        "how_to_upload": f"curl --fail -T people.csv '{url}'",
+        "next": "After the upload succeeds, call import_uploaded_file with this token.",
+    }
+
+
+def _check_upload(path: Path) -> str:
+    """Return 'csv' or 'zip', or raise ValueError saying why the file is refused."""
+    with path.open("rb") as f:
+        head = f.read(65536)
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(path) as z:
+                entries = [i for i in z.infolist()
+                           if i.filename.lower().endswith(".csv") and not i.filename.startswith("__MACOSX/")]
+                total = sum(i.file_size for i in z.infolist())
+        except zipfile.BadZipFile as exc:
+            raise ValueError("not a readable ZIP file") from exc
+        if not entries:
+            raise ValueError("the ZIP contains no .csv file")
+        if total > ZIP_MAX_UNCOMPRESSED:
+            raise ValueError(f"the ZIP expands to more than {ZIP_MAX_UNCOMPRESSED // 1048576} MB")
+        return "zip"
+    try:
+        first_line = head.decode("utf-8-sig").splitlines()[0] if head else ""
+    except UnicodeDecodeError as exc:
+        raise ValueError("not a UTF-8 CSV file") from exc
+    header = [h.strip().lower() for h in next(csv.reader([first_line]), [])]
+    if "email" not in header:
+        raise ValueError("the first line must be a CSV header with an 'email' column")
+    return "csv"
+
+
+def _upload_reply(status: int, message: str, **extra: Any) -> JSONResponse:
+    return JSONResponse({"ok": status == 200, "message": message, **extra}, status_code=status,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+async def upload_endpoint(request: Request) -> JSONResponse:
+    token = request.path_params["token"]
+    with _uploads_lock:
+        _sweep_uploads()
+        upload = _uploads.get(token)
+        if upload is None:
+            return _upload_reply(404, "Unknown or expired upload link. Ask Claude for a new one.")
+        if upload.state != "waiting":
+            return _upload_reply(410, "This upload link has already been used.")
+        stored = sum(1 for u in _uploads.values() if u.state in ("receiving", "uploaded"))
+        if stored >= UPLOAD_MAX_STORED:
+            return _upload_reply(409, "Other uploads are waiting to be imported. Import those first.")
+        upload.state = "receiving"  # blocks a second, concurrent PUT
+
+    def reject(status: int, message: str) -> JSONResponse:
+        with _uploads_lock:
+            _discard(upload)
+            upload.state = "waiting"  # a refused file doesn't burn the link
+        return _upload_reply(status, message)
+
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > UPLOAD_MAX_BYTES:
+        return reject(413, f"The file is larger than {UPLOAD_MAX_BYTES // 1048576} MB.")
+
+    UPLOAD_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    part = UPLOAD_DIR / f"{secrets.token_hex(16)}.part"
+    upload.path = part
+    size = 0
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > UPLOAD_MAX_BYTES:
+                    return reject(413, f"The file is larger than {UPLOAD_MAX_BYTES // 1048576} MB.")
+                out.write(chunk)
+    except ClientDisconnect:
+        return reject(400, "The upload was interrupted. Try again with the same link.")
+    except OSError:
+        return reject(507, "The server could not store the file. Try again later.")
+    if size == 0:
+        return reject(400, "The upload was empty.")
+    try:
+        kind = _check_upload(part)
+    except ValueError as exc:
+        return reject(415, f"File refused: {exc}.")
+
+    final = part.with_suffix(f".{kind}")
+    part.rename(final)
+    with _uploads_lock:
+        upload.path, upload.kind, upload.size = final, kind, size
+        upload.state = "uploaded"  # the link is now used
+        upload.expires_at = time.time() + UPLOAD_TTL_SECONDS  # time left to import
+    return _upload_reply(200, "Received. Ask Claude to import it (import_uploaded_file).",
+                         bytes=size, type=kind)
+
+
+UPLOAD_ROUTES = [Route("/upload/{token}", upload_endpoint, methods=["PUT"])]
+mcp.custom_route("/upload/{token}", methods=["PUT"], include_in_schema=False)(upload_endpoint)
+
+
+def _csv_row_count(path: Path) -> int:
+    with path.open("rb") as f:
+        lines = sum(1 for _ in f)
+    return max(lines - 1, 0)
+
+
+@mcp.tool()
+def import_uploaded_file(token: str) -> dict:
+    """Import a file uploaded through create_import_upload's URL into its stored lists.
+
+    Subscribe-only, into exactly the lists chosen when the URL was created.
+    Returns a busy error (the file is kept; try again) if another import is
+    running. The file is deleted once listmonk has it. Follow progress with
+    get_import_status.
+    """
+    with _uploads_lock:
+        _sweep_uploads()
+        upload = _uploads.get(token)
+        if upload is None:
+            raise ToolError("Unknown or expired upload token. Create a new upload link.")
+        if upload.state in ("waiting", "receiving"):
+            raise ToolError("Nothing has been uploaded with this token yet (or the upload is still running).")
+        if upload.state != "uploaded" or upload.path is None:
+            raise ToolError("This upload has already been imported.")
+        upload.state = "importing"  # never import the same file twice
+
+    def back_to_uploaded() -> None:
+        with _uploads_lock:
+            upload.state = "uploaded"
+
+    try:
+        if _request("GET", "/api/import/subscribers").get("status") in _IMPORT_BUSY:
+            back_to_uploaded()
+            raise ToolError(_BUSY_MESSAGE)
+        rows = _csv_row_count(upload.path) if upload.kind == "csv" else None
+        with upload.path.open("rb") as f:
+            status = _request(
+                "POST", "/api/import/subscribers",
+                data={"params": json.dumps(_import_params(upload.list_ids, upload.overwrite))},
+                files={"file": (f"upload.{upload.kind}", f,
+                                "text/csv" if upload.kind == "csv" else "application/zip")},
+            )
+    except ToolError as exc:
+        if str(exc) == _BUSY_MESSAGE:
+            raise
+        if "already running" in str(exc).lower():
+            back_to_uploaded()
+            raise ToolError(_BUSY_MESSAGE) from exc
+        with _uploads_lock:
+            _discard(upload)
+            upload.state = "done"
+        raise
+    except OSError as exc:
+        with _uploads_lock:
+            _discard(upload)
+            upload.state = "done"
+        raise ToolError(f"Could not read the uploaded file ({exc}). Upload it again.") from exc
+
+    with _uploads_lock:
+        _discard(upload)
+        upload.state = "done"
+    return {
+        "started": True,
+        "lists": upload.list_ids,
+        "file_type": upload.kind,
+        "bytes": upload.size,
+        "rows_in_file": rows,  # None for ZIP; listmonk reports the total
+        "overwrite_names_and_attribs": upload.overwrite,
+        "import_status": status,
+        "note": "Running in the background; the temp file is deleted. "
+                "Call get_import_status for progress, the final count and errors.",
     }
 
 

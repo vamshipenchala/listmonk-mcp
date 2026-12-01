@@ -55,8 +55,9 @@ def test_no_send_tool_is_registered():
     tools = asyncio.run(server.mcp.list_tools())
     names = {t.name for t in tools}
     for forbidden in ("send_campaign", "send", "test_campaign", "delete_campaign",
-                      "delete_subscriber", "delete_list", "sql_query", "import_subscribers",
+                      "delete_subscriber", "delete_list", "sql_query",
                       "schedule_campaign", "approve_send"):
+        # import_subscribers is allowed: subscribe-only, named lists (test_import.py).
         assert forbidden not in names, f"{forbidden} must not be exposed"
 
 
