@@ -145,7 +145,9 @@ JSON string or a raw SNS envelope; anything it can't read is counted as
 `unparsed`, never dropped, and the per-campaign totals reconcile with
 listmonk's own hard/soft labels. `campaign_report` gains the same split as
 extra columns (`ses_dropped`, `real_hard`, `soft`, `complaints`,
-`real_bounce_rate`), appended so existing columns keep their positions.
+`real_bounce_rate`, `real_hard_rate`), appended so existing columns keep their
+positions. The 2% stop-the-follow-up rule uses `real_hard_rate`: like SES's own
+reputation metric, it ignores soft bounces such as full mailboxes.
 
 **Test sends can't become a mailer.** listmonk's test endpoint sends whatever
 subject and body it's handed, to any existing subscriber. `send_test` takes no

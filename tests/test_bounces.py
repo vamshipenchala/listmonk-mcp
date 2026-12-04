@@ -227,7 +227,7 @@ def test_report_appends_split_columns_without_moving_old_ones():
            "click_to_open", "bounces_hard", "bounces_soft", "unsubscribes"]
     assert server.REPORT_COLUMNS[: len(old)] == old
     assert server.REPORT_COLUMNS[len(old):] == ["ses_dropped", "real_hard", "soft", "complaints",
-                                                "real_bounce_rate"]
+                                                "real_bounce_rate", "real_hard_rate"]
 
 
 def test_report_fills_split_columns(monkeypatch):
@@ -257,6 +257,7 @@ def test_report_fills_split_columns(monkeypatch):
     row = dict(zip(out["columns"], out["rows"][0]))
     assert (row["ses_dropped"], row["real_hard"], row["soft"], row["complaints"], row["real_bounce_rate"]) \
         == (2, 4, 2, 1, 0.6)
+    assert row["real_hard_rate"] == 0.4
 
 
 # --- Logs ---------------------------------------------------------------------------

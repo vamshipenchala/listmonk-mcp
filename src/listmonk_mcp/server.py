@@ -1644,7 +1644,7 @@ REPORT_STATUSES = ("running", "finished", "paused", "cancelled")
 # New columns are appended so positions of the original ones never change.
 REPORT_COLUMNS = ["id", "name", "started_at", "sent", "opens", "clicks", "open_rate", "click_rate",
                   "click_to_open", "bounces_hard", "bounces_soft", "unsubscribes",
-                  "ses_dropped", "real_hard", "soft", "complaints", "real_bounce_rate"]
+                  "ses_dropped", "real_hard", "soft", "complaints", "real_bounce_rate", "real_hard_rate"]
 
 
 def _pct(part: int | None, whole: int | None) -> float | None:
@@ -1762,7 +1762,9 @@ def bounce_breakdown(campaign_ids: list[int] | None = None, days: int = 7,
     ses_validation_suppressed, real_hard (+ by subtype), soft (+ by subtype),
     undetermined, complaints, unparsed (meta that couldn't be read -- counted,
     never dropped), real_bounce_rate = (real_hard + soft) / sent and
-    real_hard_rate, as % with one decimal. Use real_bounce_rate for the 2% rule.
+    real_hard_rate = real_hard / sent, as % with one decimal. The 2% follow-up
+    rule uses real_hard_rate (like SES reputation, it ignores soft bounces such
+    as full mailboxes).
 
     campaign_ids defaults to campaigns started in the last `days` (default 7).
     include_addresses=true adds the emails per category (max 200 each).
@@ -1799,8 +1801,9 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
     unique opens, unique clicks, open/click/click-to-open rates (%, one
     decimal), hard and soft bounces (subscribers, as listmonk labels them),
     unsubscribes since send, then the SES split from bounce records:
-    ses_dropped (SES validation drops), real_hard, soft, complaints and
-    real_bounce_rate -- use that for the 2% rule. No bodies, no daily series
+    ses_dropped (SES validation drops), real_hard, soft, complaints,
+    real_bounce_rate (real hard + soft) and real_hard_rate -- the 2% follow-up
+    rule uses real_hard_rate. No bodies, no daily series
     (get_campaign_analytics detail="daily"); details via bounce_breakdown.
     """
     wanted = status or ["running", "finished"]
@@ -1833,7 +1836,8 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
         rows.append([cid, c.get("name"), _iso(started), sent, opens, clicks, _pct(opens, sent),
                      _pct(clicks, sent), _pct(clicks, opens), bounce["'hard','complaint'"],
                      bounce["'soft'"], unsubs, split["ses_validation_suppressed"], split["real_hard"],
-                     split["soft"], split["complaints"], split["real_bounce_rate"]])
+                     split["soft"], split["complaints"], split["real_bounce_rate"],
+                     split["real_hard_rate"]])
     out: dict[str, Any] = {"days": days, "campaigns": len(rows), "columns": REPORT_COLUMNS, "rows": rows}
     if not tracking:
         out["note"] = "individual subscriber tracking is off: unique opens/clicks unavailable"
