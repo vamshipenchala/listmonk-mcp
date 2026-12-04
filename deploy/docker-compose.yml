@@ -10,8 +10,11 @@ services:
     environment:
       LISTMONK_URL: http://app:9000
       MCP_PUBLIC_HOST: listmonkmcp.destinyaiastrology.com
+      MCP_STATE_DIR: /state   # test-send records survive redeploys
     ports:
       - "127.0.0.1:8765:8765"  # only nginx on the same box can reach it
+    volumes:
+      - mcp-state:/state
     networks:
       - listmonk
     read_only: true
@@ -21,6 +24,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 384m  # includes the /tmp upload space
+
+volumes:
+  mcp-state:
 
 networks:
   listmonk:

@@ -149,6 +149,39 @@ extra columns (`ses_dropped`, `real_hard`, `soft`, `complaints`,
 positions. The 2% stop-the-follow-up rule uses `real_hard_rate`: like SES's own
 reputation metric, it ignores soft bounces such as full mailboxes.
 
+**The send rules are a gate, not a guideline.** Follow-ups are built and
+checked by tools, so the rules don't depend on the model remembering them.
+`campaign_followup` takes one or more sent campaigns and builds the reminder
+audience in one call (preview first; with a list name it creates a private
+`cmo` list and fills it server-side). It excludes, and counts separately:
+clickers, anyone who bounced on a source (or ever hard-bounced or
+complained), anyone unsubscribed from any list or blocklisted, disabled
+accounts, mailcheck invalid or risky, the do-not-send review lists and the
+waitlist, and three per-person caps -- no campaign in the previous 72 hours,
+no more than 3 in 14 days, and a rest after two unopened campaigns in a row.
+listmonk keeps no per-recipient send log, so "received" means "was subscribed
+to one of the campaign's lists when it went out", worked out inside listmonk's
+database, and every window is measured back from the planned send time.
+
+`presend_audit` returns pass / warning / block for each rule with its
+numbers: new addresses only go out if the previous send day's real hard
+bounce rate (SES validation drops and soft bounces excluded) is at most 2%;
+follow-up audiences must contain no one who bounced; within a `seq:` sequence
+one send over 2% unsubscribes warns and two in a row block; complaints over
+0.1% (or any on a send under 1,000) block; the daily volume around the send
+must stay under 48,500; and the copy is checked (subject length, 60-100
+words of visible message text -- small print, the unsubscribe line, badge alt
+text and anything after the sign-off don't count -- no em or en dashes,
+tracked links, one ask per email with App Store and Google Play badges
+counting as one, the sign-off, an unsubscribe link, the template compiling,
+attributes present for real subscribers). Subjects may repeat across batches
+of a sequence; the check is the real rule, that nobody on this audience has
+already received a campaign with the same subject. The last check is that a test of *this exact version* went to
+the owner: `send_test` records a fingerprint of what it sent, kept on a
+small volume so it survives redeploys, and any edit afterwards voids it.
+Limits are compared on exact fractions, not rounded percentages -- 0.15%
+rounds to 0.1% and would otherwise slip under a 0.1% limit.
+
 **Test sends can't become a mailer.** listmonk's test endpoint sends whatever
 subject and body it's handed, to any existing subscriber. `send_test` takes no
 content — it sends the campaign exactly as saved — and only to addresses in a
@@ -223,7 +256,7 @@ sudo certbot --nginx -d <your-host>
 uv run pytest -q
 ```
 
-219 tests, no network needed. A fake listmonk records every call, so the tests
+256 tests, no network needed. A fake listmonk records every call, so the tests
 prove *which credential* made each request and that nothing is written before
 approval. They cover: no tool can send or schedule (and the refusal reason
 reaches Claude); only pause/unschedule ever load the send credential, and every

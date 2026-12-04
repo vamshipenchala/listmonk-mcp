@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -124,8 +125,8 @@ def _send_token() -> str:
     return _check_token(SEND_TOKEN_FILE.read_text().strip(), str(SEND_TOKEN_FILE))
 
 
-def _request(method: str, path: str, token: str | None = None, **kw: Any) -> Any:
-    """Call listmonk and unwrap its {"data": ...} envelope.
+def _request(method: str, path: str, token: str | None = None, raw: bool = False, **kw: Any) -> Any:
+    """Call listmonk and unwrap its {"data": ...} envelope (raw=True: the text).
 
     `token` defaults to the read credential. Only the approval handler passes
     the send credential.
@@ -159,6 +160,8 @@ def _request(method: str, path: str, token: str | None = None, **kw: Any) -> Any
     if resp.status_code >= 400:
         raise ToolError(f"listmonk returned {resp.status_code}: {resp.text}")
 
+    if raw:
+        return resp.text
     payload = resp.json()
     return payload.get("data", payload) if isinstance(payload, dict) else payload
 
@@ -417,6 +420,23 @@ def list_templates() -> dict:
 
 # --- Write ------------------------------------------------------------------
 
+_SEQ_TAG = re.compile(r"^seq:[a-z0-9][a-z0-9-]{0,60}$")
+
+
+def _check_tags(tags: list[str]) -> list[str]:
+    """At most one well-formed sequence tag."""
+    seq = [t for t in tags if t.startswith("seq:")]
+    bad = [t for t in seq if not _SEQ_TAG.match(t)]
+    if bad or len(seq) > 1:
+        raise _fail(f"bad sequence tag(s) {seq}",
+                    "use one tag like seq:website-to-app-us (lowercase letters, digits, dashes)")
+    return tags
+
+
+def _seq_of(campaign: dict[str, Any]) -> str | None:
+    return next((t for t in campaign.get("tags") or [] if str(t).startswith("seq:")), None)
+
+
 
 @mcp.tool()
 def create_campaign(
@@ -432,6 +452,8 @@ def create_campaign(
     """Create a campaign as a DRAFT. It is not sent and not scheduled.
 
     Returns the new campaign's id. Review it in listmonk before scheduling.
+    `tags` may include one sequence tag, e.g. "seq:website-to-app-us", which
+    links follow-ups so presend_audit can check the previous send.
     """
     payload: dict[str, Any] = {
         "name": name,
@@ -446,7 +468,7 @@ def create_campaign(
     if template_id:
         payload["template_id"] = template_id
     if tags:
-        payload["tags"] = tags
+        payload["tags"] = _check_tags(tags)
     created = _request("POST", "/api/campaigns", json=payload)
     return {"created_as_draft": created, "reminder": "Not sent. Use request_send to get the user an approval link."}
 
@@ -478,8 +500,12 @@ def update_campaign(
     body: str | None = None,
     lists: list[int] | None = None,
     content_type: str | None = None,
+    tags: list[str] | None = None,
 ) -> dict:
-    """Update a draft or paused campaign's content or targeting.
+    """Update a draft or paused campaign's content, targeting or tags.
+
+    `tags` replaces the campaign's tags; it may include one sequence tag
+    ("seq:<name>").
 
     Scheduled campaigns can't be edited here: the human approved that exact
     content. Unschedule first with set_campaign_status(status="draft").
@@ -492,7 +518,8 @@ def update_campaign(
             "set it back to draft first, then request a new approval."
         )
     payload = _campaign_payload(
-        current, name=name, subject=subject, body=body, lists=lists, content_type=content_type
+        current, name=name, subject=subject, body=body, lists=lists, content_type=content_type,
+        tags=_check_tags(tags) if tags is not None else None,
     )
     return {"updated": _request("PUT", f"/api/campaigns/{campaign_id}", json=payload)}
 
@@ -1271,6 +1298,52 @@ def import_uploaded_file(token: str) -> dict:
 
 
 # --- Test sends --------------------------------------------------------------
+# Tests are recorded with a fingerprint of the exact version sent, so
+# presend_audit can tell whether the CURRENT version was tested. listmonk keeps
+# no record of test sends. Saved to MCP_STATE_DIR when set (a volume in the
+# deployment), so a redeploy doesn't forget them.
+
+_tests_sent: dict[int, dict[str, Any]] = {}
+_tests_lock = threading.Lock()
+
+
+def _state_file() -> Path | None:
+    d = os.environ.get("MCP_STATE_DIR", "").strip()
+    return Path(d) / "tests-sent.json" if d else None
+
+
+def _load_tests() -> dict[int, dict[str, Any]]:
+    f = _state_file()
+    if f and f.exists():
+        try:
+            return {int(k): v for k, v in json.loads(f.read_text()).items()}
+        except (ValueError, OSError):
+            return {}
+    return {}
+
+
+def _record_test(campaign_id: int, campaign: dict[str, Any], recipients: list[str]) -> None:
+    entry = {"fingerprint": _fingerprint(campaign), "at": _iso(datetime.now(timezone.utc)),
+             "to": sorted(recipients)}
+    with _tests_lock:
+        _tests_sent.update(_load_tests())
+        _tests_sent[campaign_id] = entry
+        f = _state_file()
+        if f:
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_suffix(".tmp")
+                tmp.write_text(json.dumps(_tests_sent))
+                tmp.replace(f)
+            except OSError:
+                pass  # still recorded in memory
+
+
+def _last_test(campaign_id: int) -> dict[str, Any] | None:
+    with _tests_lock:
+        _tests_sent.update(_load_tests())
+        return _tests_sent.get(int(campaign_id))
+
 
 
 def _test_recipients() -> list[str]:
@@ -1310,6 +1383,7 @@ def send_test(campaign_id: int, recipients: list[str] | None = None) -> dict:
     payload = _campaign_payload(current)
     payload["subscribers"] = chosen
     _request("POST", f"/api/campaigns/{campaign_id}/test", json=payload)
+    _record_test(int(campaign_id), current, chosen)
     return {
         "sent_test_to": chosen,
         "campaign": current.get("name"),
@@ -1371,92 +1445,78 @@ _TRACKING_OFF = ("individual subscriber tracking is off",
                  "Settings > Privacy > Individual subscriber tracking")
 
 
-@mcp.tool(structured_output=False)
-def campaign_followup(
-    campaign_id: int,
-    segment: Literal["not_clicked", "opened_not_clicked", "not_opened", "clicked"] = "not_clicked",
-    exclude_mailcheck_invalid: bool = True,
-    sample_limit: int = 10,
-    page: int = 1,
-) -> str:
-    """Morning check for a sent campaign: who engaged and who should get a reminder.
+# ---- Follow-up rules ------------------------------------------------------------
+# "Received a campaign" = was subscribed to one of its lists when it went out
+# (listmonk keeps no per-recipient send log). Windows are measured back from the
+# planned send time, so a list built early doesn't wrongly exclude people.
 
-    Returns counts (sent, eligible, opened, clicked, opened_not_clicked,
-    not_opened), exclusions, the segment's size, a sample of 10 people (name is
-    null when it's just the email's local part; sample_limit up to 200, `page`
-    pages through the whole segment) and `query`: a
-    SQL fragment selecting exactly the segment, ready for add_matching_to_list.
-    Engagement counts cover eligible recipients only (still subscribed,
-    enabled, no hard bounce/complaint, mailcheck not invalid by default).
-    """
-    c = _request("GET", f"/api/campaigns/{campaign_id}")
-    if c.get("status") not in ("running", "finished"):
-        raise _fail(f"campaign {campaign_id} is {c.get('status')}",
-                    "follow-ups work on running or finished campaigns")
-    if not c.get("started_at"):
-        raise _fail(f"campaign {campaign_id} has no start time", "wait until it has started sending")
-    if not _tracking_on():
-        raise _fail(*_TRACKING_OFF)
-    list_ids = [l["id"] for l in c.get("lists") or [] if l.get("id")]
-    if not list_ids:
-        raise _fail("the campaign's lists no longer exist", "check the campaign in listmonk")
+DO_NOT_SEND_LIST_NAMES = (REVIEW_LIST_NAME, "ChatGPT users review set (do not send)")
+WAITLIST_NAME = "Destiny Mobile Apps Waitlist"
+CAP_RECENT_HOURS = 72          # nobody gets two campaigns within 72 hours
+CAP_WINDOW_DAYS = 14           # ... or 3+ in 14 days
+CAP_MAX_IN_WINDOW = 3
+RESTING_RUN = 2                # 2 unopened in a row, last within 14 days -> resting
+NEW_BATCH_MAX_HARD_RATE = 2.0  # rule 1
+UNSUB_WARN_RATE = 2.0          # rule 3
+COMPLAINT_MAX_RATE = 0.1       # rule 4
+COMPLAINT_SMALL_LIST = 1000
+DAILY_VOLUME_LIMIT = 48_500    # rule 10
+SUBJECT_MAX = 60
+BODY_WORDS = (60, 100)
+_WHEN = "COALESCE(c.started_at,c.send_at)"
+_SENT_STATUSES = "('running','finished','scheduled','paused','cancelled')"
 
-    cid, L, T = int(campaign_id), _ids_sql(list_ids), _ts_sql(c["started_at"])
-    member = f"SELECT 1 FROM subscriber_lists sl WHERE sl.subscriber_id={_SUB}.id AND sl.list_id IN({L}) AND sl.created_at<={T}"
-    sent_q = f"EXISTS({member} AND (sl.status<>'unsubscribed' OR sl.updated_at>{T}))"  # was on a list at send time
-    still = f"EXISTS({member} AND sl.status<>'unsubscribed')"
-    eligible_q = f"{still} AND {_SUB}.status='enabled' AND NOT {_HARD}"
-    if exclude_mailcheck_invalid:
-        eligible_q += f" AND {_MC_NOT_INVALID}"
-    viewed = f"EXISTS(SELECT 1 FROM campaign_views v WHERE v.campaign_id={cid} AND v.subscriber_id={_SUB}.id)"
-    clicked = f"EXISTS(SELECT 1 FROM link_clicks k WHERE k.campaign_id={cid} AND k.subscriber_id={_SUB}.id)"
 
-    sent, eligible = _count(sent_q), _count(eligible_q)
-    opened = _count(f"{eligible_q} AND {viewed}")
-    n_clicked = _count(f"{eligible_q} AND {clicked}")
-    # Views/clicks recorded without subscriber IDs = tracking was off when it went out.
-    if (c.get("views") and not opened and not _count(viewed)) or \
-       (c.get("clicks") and not n_clicked and not _count(clicked)):
-        raise _fail("this campaign's opens/clicks were recorded without subscriber IDs",
-                    "individual subscriber tracking was off when it was sent; "
-                    + _TRACKING_OFF[1] + " (affects future campaigns)")
-    opened_not_clicked = _count(f"{eligible_q} AND {viewed} AND NOT {clicked}")
+def _received(until: str, since: str | None = None, exclude_cid: int | None = None) -> str:
+    """SELECT of (campaign id, time) the current subscriber received before `until`."""
+    sql = (f"SELECT DISTINCT c.id,{_WHEN} AS t FROM campaigns c JOIN campaign_lists cl ON cl.campaign_id=c.id "
+           f"JOIN subscriber_lists sl ON sl.list_id=cl.list_id WHERE sl.subscriber_id={_SUB}.id "
+           f"AND c.status IN {_SENT_STATUSES} AND {_WHEN}<'{until}' AND sl.created_at<={_WHEN} "
+           f"AND (sl.status<>'unsubscribed' OR sl.updated_at>{_WHEN})")
+    if since:
+        sql += f" AND {_WHEN}>'{since}'"
+    if exclude_cid is not None:
+        sql += f" AND c.id<>{int(exclude_cid)}"
+    return sql
 
-    excluded = {
-        "unsubscribed_since": _count(f"{sent_q} AND NOT {still}"),
-        "blocklisted": _count(f"{sent_q} AND {_SUB}.status='blocklisted'"),
-        "hard_bounced": _count(f"{sent_q} AND {_HARD}"),
-        "mailcheck_invalid": _count(f"{sent_q} AND {_MC_INVALID}"),
+
+def _caps(at: datetime, exclude_cid: int | None = None) -> dict[str, str]:
+    """Per-person caps (rule 7) as SQL conditions, relative to send time `at`."""
+    until = _iso(at)
+    recent = _received(until, _iso(at - timedelta(hours=CAP_RECENT_HOURS)), exclude_cid)
+    window = _received(until, _iso(at - timedelta(days=CAP_WINDOW_DAYS)), exclude_cid)
+    last = _received(until, None, exclude_cid) + f" ORDER BY t DESC LIMIT {RESTING_RUN}"
+    unopened = (f"NOT EXISTS(SELECT 1 FROM campaign_views v WHERE v.campaign_id=r.id AND v.subscriber_id={_SUB}.id) "
+                f"AND NOT EXISTS(SELECT 1 FROM link_clicks k WHERE k.campaign_id=r.id AND k.subscriber_id={_SUB}.id)")
+    return {
+        "got_campaign_72h": f"EXISTS({recent})",
+        "three_in_14d": f"(SELECT COUNT(*) FROM ({window}) w)>={CAP_MAX_IN_WINDOW}",
+        "resting": (f"COALESCE((SELECT COUNT(*) FILTER (WHERE {unopened})={RESTING_RUN} "
+                    f"AND MAX(r.t)>'{_iso(at - timedelta(days=CAP_WINDOW_DAYS))}' FROM ({last}) r),FALSE)"),
     }
-    disabled = _count(f"{sent_q} AND {_SUB}.status='disabled'")
-    if disabled:
-        excluded["disabled"] = disabled
-    excluded["total_distinct"] = sent - eligible
-    if not exclude_mailcheck_invalid:
-        excluded["note"] = "mailcheck_invalid is counted but not excluded"
 
-    segment_q = {
-        "not_clicked": f"{eligible_q} AND NOT {clicked}",
-        "opened_not_clicked": f"{eligible_q} AND {viewed} AND NOT {clicked}",
-        "not_opened": f"{eligible_q} AND NOT {viewed}",
-        "clicked": f"{eligible_q} AND {clicked}",
-    }[segment]
-    data = _request("GET", "/api/subscribers", params={
-        "query": segment_q, "per_page": max(1, min(sample_limit, 200)), "page": max(page, 1)})
-    return _out({
-        "campaign": {"id": cid, "name": c.get("name"), "started_at": _iso(c["started_at"]),
-                     "lists": [l.get("name") for l in c.get("lists") or []], "listmonk_sent": c.get("sent")},
-        "counts": {"sent": sent, "eligible": eligible, "opened": opened, "clicked": n_clicked,
-                   "opened_not_clicked": opened_not_clicked, "not_opened": eligible - opened},
-        "excluded": excluded,
-        "segment": segment,
-        "segment_count": int(data.get("total", 0)),
-        "sample": _table([{"id": s.get("id"), "email": s.get("email"), "name": _real_name(s)}
-                          for s in data.get("results") or []], ["id", "email", "name"]),
-        "query": segment_q,
-        "note": "Opens are soft (Apple Mail pre-loads images): remind not_clicked. "
-                "'sent' is estimated from list membership at send time.",
-    }, untrusted=True)
+
+def _named_lists() -> dict[str, list[int]]:
+    """Ids of the do-not-send lists and the waitlist, matched by exact name."""
+    data = _request("GET", "/api/lists", params={"per_page": "all", "minimal": "true"})
+    rows = data if isinstance(data, list) else data.get("results") or []
+    out: dict[str, list[int]] = {"do_not_send": [], "waitlist": []}
+    for l in rows:
+        name = str(l.get("name", "")).strip()
+        if name in DO_NOT_SEND_LIST_NAMES:
+            out["do_not_send"].append(int(l["id"]))
+        elif name == WAITLIST_NAME:
+            out["waitlist"].append(int(l["id"]))
+    return out
+
+
+def _parse_at(send_at: str | None) -> datetime:
+    if not send_at:
+        return datetime.now(timezone.utc)
+    when = _parse_send_at(send_at)
+    if when <= datetime.now(timezone.utc):
+        raise _fail("send_at is in the past", "give the planned send time, e.g. 2026-12-08T07:30:00-08:00")
+    return when
 
 
 def _real_name(s: dict[str, Any]) -> str | None:
@@ -1466,167 +1526,119 @@ def _real_name(s: dict[str, Any]) -> str | None:
     return None if not name or name.lower() == local.lower() else name
 
 
+@mcp.tool(structured_output=False)
+def campaign_followup(
+    campaign_ids: list[int] | None = None,
+    target: Literal["non_clickers", "non_openers"] = "non_clickers",
+    list_name: str | None = None,
+    include_waitlist: bool = False,
+    exclude_list_ids: list[int] | None = None,
+    send_at: str | None = None,
+    sample_limit: int = 10,
+    include_query: bool = False,
+    campaign_id: int | None = None,
+) -> str:
+    """Build a follow-up audience from earlier campaigns' recipients, in one call.
+
+    Without list_name it only previews: counts and a sample, nothing written.
+    With list_name it creates a private list tagged "cmo" and fills it.
+    target: non_clickers (default) or non_openers of the source campaign(s).
+    Excluded automatically, each counted: clicked any source; bounced (any
+    bounce on a source, or ever hard/complaint); unsubscribed from any list or
+    blocklisted; not enabled; mailcheck invalid or risky; on the do-not-send
+    review lists or the Waitlist (unless include_waitlist); exclude_list_ids;
+    got any campaign in the 72 h before send_at; got 3+ in the 14 days before;
+    resting (last 2 received unopened, latest within 14 days). send_at (RFC3339)
+    defaults to now. include_query returns the SQL. campaign_id = one source.
+    """
+    ids = sorted({int(i) for i in (campaign_ids or [])} | ({int(campaign_id)} if campaign_id else set()))
+    if not 1 <= len(ids) <= 10:
+        raise _fail("give 1-10 source campaign ids", "pass campaign_ids, e.g. [16]")
+    at = _parse_at(send_at)
+    sources = []
+    for i in ids:
+        c = _request("GET", f"/api/campaigns/{i}")
+        if not c.get("started_at") or c.get("status") not in ("running", "finished", "paused", "cancelled"):
+            raise _fail(f"campaign {i} is {c.get('status')}", "sources must be campaigns that were sent")
+        sources.append(c)
+    if not _tracking_on():
+        raise _fail(*_TRACKING_OFF)
+
+    src = _ids_sql(ids)
+    base = (f"EXISTS(SELECT 1 FROM campaigns c JOIN campaign_lists cl ON cl.campaign_id=c.id "
+            f"JOIN subscriber_lists sl ON sl.list_id=cl.list_id WHERE c.id IN({src}) "
+            f"AND sl.subscriber_id={_SUB}.id AND sl.created_at<=c.started_at "
+            f"AND (sl.status<>'unsubscribed' OR sl.updated_at>c.started_at))")
+    clicked = f"EXISTS(SELECT 1 FROM link_clicks k WHERE k.campaign_id IN({src}) AND k.subscriber_id={_SUB}.id)"
+    viewed = f"EXISTS(SELECT 1 FROM campaign_views v WHERE v.campaign_id IN({src}) AND v.subscriber_id={_SUB}.id)"
+    target_q = f"{base} AND NOT {clicked}" + (f" AND NOT {viewed}" if target == "non_openers" else "")
+
+    named = _named_lists()
+    on = f"SELECT 1 FROM subscriber_lists x WHERE x.subscriber_id={_SUB}.id"
+    excl: dict[str, str] = {
+        "bounced": (f"EXISTS(SELECT 1 FROM bounces b WHERE b.subscriber_id={_SUB}.id "
+                    f"AND (b.campaign_id IN({src}) OR b.type IN('hard','complaint')))"),
+        "unsubscribed_or_blocklisted": f"{_SUB}.status='blocklisted' OR EXISTS({on} AND x.status='unsubscribed')",
+        "not_enabled": f"{_SUB}.status<>'enabled'",
+        "mailcheck_invalid_or_risky": f"COALESCE({_MC},'') IN('invalid','risky')",
+    }
+    if named["do_not_send"]:
+        excl["do_not_send_lists"] = f"EXISTS({on} AND x.list_id IN({_ids_sql(named['do_not_send'])}) AND x.status<>'unsubscribed')"
+    if named["waitlist"] and not include_waitlist:
+        excl["waitlist"] = f"EXISTS({on} AND x.list_id IN({_ids_sql(named['waitlist'])}) AND x.status<>'unsubscribed')"
+    if exclude_list_ids:
+        excl["exclude_lists"] = f"EXISTS({on} AND x.list_id IN({_ids_sql(exclude_list_ids)}))"
+    excl.update(_caps(at))
+    final_q = target_q + "".join(f" AND NOT ({cond})" for cond in excl.values())
+
+    counts: dict[str, Any] = {"recipients": _count(base), "clicked": _count(f"{base} AND {clicked}")}
+    if target == "non_openers":
+        counts["opened"] = _count(f"{base} AND NOT {clicked} AND {viewed}")
+    counts["target"] = _count(target_q)
+    excluded = {name: _count(f"{target_q} AND ({cond})") for name, cond in excl.items()}
+    final = _count(final_q)
+
+    out: dict[str, Any] = {
+        "sources": [{"id": c.get("id"), "name": c.get("name"), "started_at": _iso(c.get("started_at"))}
+                    for c in sources],
+        "target": target, "send_at": _iso(at), "counts": counts, "excluded": excluded, "final": final,
+    }
+    missing = [n for n, k in (("do-not-send lists", "do_not_send"), ("waitlist", "waitlist")) if not named[k]]
+    if missing:
+        out["note"] = f"not found by name, so not excluded: {', '.join(missing)}"
+
+    if list_name is not None:
+        name = list_name.strip()
+        if not name or len(name) > 200:
+            raise _fail("list_name is empty or too long", "give a short descriptive name")
+        existing = _request("GET", "/api/lists", params={"per_page": "all", "minimal": "true"})
+        rows = existing if isinstance(existing, list) else existing.get("results") or []
+        if any(str(l.get("name", "")).strip().lower() == name.lower() for l in rows):
+            raise _fail(f"a list named {name!r} already exists", "pick a new name; follow-ups always get a new list")
+        created = _request("POST", "/api/lists", json={"name": name, "type": "private", "optin": "single",
+                                                        "tags": ["cmo"]})
+        lid = int(created["id"])
+        if final:
+            _request("PUT", "/api/subscribers/query/lists", json={
+                "query": final_q, "action": "add", "target_list_ids": [lid], "status": "confirmed"})
+        members = int(_request("GET", "/api/subscribers", params={"list_id": lid, "per_page": 1}).get("total", 0))
+        out["list"] = {"id": lid, "name": name, "members": members}
+
+    sample = _request("GET", "/api/subscribers", params={"query": final_q, "per_page": max(1, min(sample_limit, 200))})
+    out["sample"] = _table([{"id": s.get("id"), "email": s.get("email"), "name": _real_name(s)}
+                            for s in sample.get("results") or []], ["id", "email", "name"])
+    if include_query:
+        out["query"] = final_q
+    return _out(out, untrusted=True)
+
+
+# ---- Pre-send audit ------------------------------------------------------------
+
 def _when(ts: str) -> dict[str, str]:
     dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    return {"send_at_utc": _iso(ts) or "",
-            "send_at_pst": dt.astimezone(SEND_TZ).strftime("%Y-%m-%d %H:%M %Z"),
-            "send_at_ist": dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")}
-
-
-@mcp.tool(structured_output=False)
-def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_limit: int = 10) -> str:
-    """One read-only check before a send: is this audience (and campaign) safe?
-
-    Returns verdict ok | warn | block with reasons; audience totals; mailcheck
-    status counts (incl. never_checked and stale > 90 days); bounce history;
-    typo-domain addresses (up to sample_limit, with whether the corrected
-    address already exists -- flag for review, never blocklist); role-address
-    count; and exclude_query, a SQL fragment for sendable people to leave out.
-    With campaign_id it also checks the campaign: lists match, subject/from/
-    template set, unsubscribe link, tracked link, leftover placeholders or test
-    text, and the send time in UTC/PST/IST. Changes nothing.
-    """
-    ids = sorted({int(i) for i in list_ids})
-    if not ids:
-        raise _fail("no lists given", "pass list_ids, e.g. [17, 18]")
-    lists = {i: _request("GET", f"/api/lists/{i}") for i in ids}
-    block: list[str] = []
-    warn: list[str] = []
-
-    for i, l in lists.items():
-        name, tags = str(l.get("name", "")), l.get("tags") or []
-        if name.strip() == REVIEW_LIST_NAME:
-            block.append(f"list {i} is the '{REVIEW_LIST_NAME}' list")
-        elif DO_NOT_MAIL_TAG in tags:
-            block.append(f"list {i} ({name}) is tagged {DO_NOT_MAIL_TAG}")
-        elif "do not send" in name.lower():
-            warn.append(f"list {i} ({name}) is named 'do not send'")
-
-    L = _ids_sql(ids)
-    single = [i for i, l in lists.items() if l.get("optin") != "double"]
-    double = [i for i, l in lists.items() if l.get("optin") == "double"]
-    on = f"SELECT 1 FROM subscriber_lists sl WHERE sl.subscriber_id={_SUB}.id"
-    member_q = f"EXISTS({on} AND sl.list_id IN({L}))"
-    send_conds = []
-    if single:
-        send_conds.append(f"(sl.list_id IN({_ids_sql(single)}) AND sl.status<>'unsubscribed')")
-    if double:
-        send_conds.append(f"(sl.list_id IN({_ids_sql(double)}) AND sl.status='confirmed')")
-    sendable_q = f"{_SUB}.status='enabled' AND EXISTS({on} AND ({' OR '.join(send_conds)}))"
-
-    members, sendable = _count(member_q), _count(sendable_q)
-    audience: dict[str, Any] = {
-        "members": members, "sendable": sendable,
-        "unconfirmed": _count(f"EXISTS({on} AND sl.list_id IN({_ids_sql(double)}) AND sl.status='unconfirmed')")
-        if double else 0,
-        "blocklisted": _count(f"{member_q} AND {_SUB}.status='blocklisted'"),
-        "unsubscribed": _count(f"{member_q} AND NOT EXISTS({on} AND sl.list_id IN({L}) AND sl.status<>'unsubscribed')"),
-    }
-
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_MAILCHECK_DAYS)).strftime("%Y-%m-%d")
-    mailcheck = {st: _count(f"{sendable_q} AND {_MC}='{st}'") for st in ("valid", "invalid", "risky", "unknown")}
-    mailcheck["never_checked"] = _count(f"{sendable_q} AND NOT ({_SUB}.attribs ? 'mailcheck')")
-    mailcheck["stale"] = _count(f"{sendable_q} AND {_SUB}.attribs->'mailcheck'->>'checked_at'<'{cutoff}'")
-    bounces = {"soft_any": _count(f"{sendable_q} AND {_SOFT}"),
-               "hard_or_complaint": _count(f"{sendable_q} AND {_HARD}")}
-
-    typo_page = _request("GET", "/api/subscribers", params={
-        "query": f"{sendable_q} AND {_TYPO}", "per_page": max(1, min(sample_limit, 50))})
-    typo_total = int(typo_page.get("total", 0))
-    typos = []
-    for s in typo_page.get("results") or []:
-        email = str(s.get("email", "")).lower()
-        local, _, domain = email.partition("@")
-        fixed = f"{local}@{TYPO_DOMAINS.get(domain, domain)}"
-        typos.append({"email": email, "suggested": fixed, "_fixed": fixed})
-    checkable = [t["_fixed"] for t in typos if _EXACT_EMAIL.match(t["_fixed"])]
-    existing: set[str] = set()
-    if checkable:
-        literal = ",".join(f"'{e}'" for e in checkable)  # safe: _EXACT_EMAIL admits no quotes
-        found = _request("GET", "/api/subscribers", params={
-            "query": f"LOWER({_SUB}.email) IN({literal})", "per_page": len(checkable)})
-        existing = {str(s.get("email", "")).lower() for s in found.get("results") or []}
-    for t in typos:
-        t["corrected_exists"] = t.pop("_fixed") in existing
-    roles = _count(f"{sendable_q} AND {_ROLE}")
-
-    exclude_q = f"{sendable_q} AND ({_HARD} OR {_MC_INVALID} OR {_TYPO})"
-    audience["after_exclusions"] = sendable - _count(exclude_q)
-
-    if sendable == 0:
-        warn.append("no sendable subscribers on these lists")
-    if mailcheck["invalid"]:
-        warn.append(f"{mailcheck['invalid']} sendable addresses are mailcheck-invalid")
-    if bounces["hard_or_complaint"]:
-        warn.append(f"{bounces['hard_or_complaint']} sendable addresses hard-bounced or complained before")
-    if typo_total:
-        warn.append(f"{typo_total} addresses on typo domains (review; don't blocklist)")
-    if roles:
-        warn.append(f"{roles} role addresses (info@, support@ ...)")
-    if mailcheck["never_checked"] or mailcheck["stale"]:
-        warn.append(f"mailcheck: {mailcheck['never_checked']} never checked, {mailcheck['stale']} stale")
-
-    campaign: dict[str, Any] | None = None
-    if campaign_id is not None:
-        campaign, c_block, c_warn = _audit_campaign(int(campaign_id), ids, sendable_q, sendable)
-        block += c_block
-        warn += c_warn
-
-    verdict = "block" if block else "warn" if warn else "ok"
-    return _out({
-        "verdict": verdict,
-        "reasons": block + warn,
-        "audience": audience,
-        "mailcheck": mailcheck,
-        "bounces": bounces,
-        "typo_count": typo_total,
-        "typos": typos,
-        "role_addresses": roles,
-        "campaign": campaign,
-        "exclude_query": exclude_q,
-    }, untrusted=True)
-
-
-def _audit_campaign(cid: int, list_ids: list[int], sendable_q: str, sendable: int
-                    ) -> tuple[dict[str, Any], list[str], list[str]]:
-    c = _request("GET", f"/api/campaigns/{cid}")
-    block: list[str] = []
-    warn: list[str] = []
-    camp_lists = sorted(l["id"] for l in c.get("lists") or [] if l.get("id"))
-    if camp_lists != list_ids:
-        block.append(f"campaign {cid} targets lists {camp_lists}, not the audited {list_ids}")
-    if not str(c.get("subject") or "").strip():
-        block.append("subject is empty")
-    if not str(c.get("from_email") or "").strip():
-        warn.append("from email is not set (listmonk's default will be used)")
-    body = str(c.get("body") or "")
-    template = ""
-    if c.get("template_id"):
-        template = str(_request("GET", f"/api/templates/{int(c['template_id'])}").get("body") or "")
-    else:
-        warn.append("no template set")
-    if "UnsubscribeURL" not in body and "UnsubscribeURL" not in template:
-        block.append("no unsubscribe link (UnsubscribeURL) in the body or template")
-    if "TrackLink" not in body:
-        warn.append("no tracked link (TrackLink) in the body; clicks won't be measured")
-    keys = sorted({a or b for a, b in _ATTR_KEY.findall(body + template)})
-    for key in keys:
-        if sendable and not _count(f"{sendable_q} AND {_SUB}.attribs ? '{key}'"):  # key matched [A-Za-z0-9_]
-            warn.append(f"body uses .Subscriber.Attribs.{key} but no sendable subscriber has it")
-    leftover = sorted({m.lower() for m in _LEFTOVER.findall(body + " " + str(c.get("subject") or ""))})
-    if leftover:
-        warn.append(f"leftover text in subject/body: {', '.join(leftover)}")
-    if re.match(r"^\s*\[?test\b", str(c.get("subject") or ""), re.I):
-        warn.append("subject starts with 'test'")
-
-    out: dict[str, Any] = {"id": cid, "status": c.get("status")}
-    if c.get("send_at"):
-        out.update(_when(c["send_at"]))
-        local = datetime.fromisoformat(c["send_at"].replace("Z", "+00:00")).astimezone(SEND_TZ)
-        if (local.hour, local.minute) != (7, 30) and _spans_countries(sendable_q):
-            warn.append(f"lists span several countries and the send time is {local:%H:%M %Z}, not 7:30 AM PST")
-    out["issues"] = block + warn
-    return out, block, warn
+    return {"utc": _iso(ts) or "",
+            "pst": dt.astimezone(SEND_TZ).strftime("%Y-%m-%d %H:%M %Z"),
+            "ist": dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")}
 
 
 def _spans_countries(sendable_q: str) -> bool:
@@ -1640,11 +1652,342 @@ def _spans_countries(sendable_q: str) -> bool:
     return _count(f"{sendable_q} AND {_SUB}.attribs ? 'country' AND {_SUB}.attribs->>'country'<>'{country}'") > 0
 
 
+def _all_campaigns() -> list[dict[str, Any]]:
+    data = _request("GET", "/api/campaigns", params={"per_page": 200, "no_body": "true",
+                                                     "order_by": "created_at", "order": "desc"})
+    return list(data.get("results") or [])
+
+
+def _dt(ts: Any) -> datetime | None:
+    return datetime.fromisoformat(str(ts).replace("Z", "+00:00")) if ts else None
+
+
+def _visible_words(body: str) -> list[str]:
+    text = re.sub(r"(?is)<(div|span|p|td)\b[^>]*display\s*:\s*none[^>]*>.*?</\1>", " ", body)  # preheader
+    text = re.sub(r"(?is)<(style|script)\b[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"\{\{.*?\}\}", " ", text)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    return [w for w in text.split() if re.search(r"[A-Za-z0-9]", w)]
+
+
+_HREF = re.compile(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+_STORE_HOSTS = frozenset({"apps.apple.com", "itunes.apple.com", "play.google.com"})
+_TRACKLINK_FN = re.compile(r'TrackLink\s+"([^"]+)"')
+_SMALL_PRINT_PX = 13
+_BLOCK = re.compile(r"(?is)<(p|div|td|span|table)\b([^>]*)>.*?</\1>")
+
+
+def _ask(anchor_attrs: str) -> str:
+    """What a button asks for: its destination host. App Store and Google Play
+    badges side by side are one ask ("install the app")."""
+    m = _HREF.search(anchor_attrs)
+    url = html.unescape((m.group(1) or m.group(2)) if m else "").strip()
+    fn = _TRACKLINK_FN.search(url)
+    url = (fn.group(1) if fn else url).removesuffix("@TrackLink")
+    host = urlparse(url).netloc.lower().removeprefix("www.")
+    return "app stores" if host in _STORE_HOSTS else (host or url[:40] or "unknown")
+
+
+def _body_words(body: str) -> list[str]:
+    """Words a reader sees as the message: not the hidden preheader, small print
+    (fallback links, footers), the unsubscribe line, image alt text, or anything
+    after the sign-off. The template's own boilerplate isn't in the body."""
+    sign = re.search(r"Best,\s*<br\s*/?>\s*Team Destiny", body, re.I)
+    text = body[: sign.end()] if sign else body
+
+    def keep(m: re.Match) -> str:
+        attrs, whole = m.group(2), m.group(0)
+        size = re.search(r"font-size\s*:\s*(\d+(?:\.\d+)?)px", attrs, re.I)
+        if "UnsubscribeURL" in whole or (size and float(size.group(1)) <= _SMALL_PRINT_PX):
+            return " "
+        return whole
+    return _visible_words(_BLOCK.sub(keep, text))
+_ANCHOR = re.compile(r"(?is)<a\b([^>]*)>(.*?)</a>")
+_SIGNOFF = re.compile(r"Best,\s*<br\s*/?>\s*Team Destiny\s*(?:</[a-z0-9]+>\s*)*\Z", re.I)
+_DASHES = ("—", "–")
+
+
+def _copy_checks(c: dict[str, Any], template: str, campaigns: list[dict[str, Any]]) -> list[list[Any]]:
+    """Rule 11. Rows of [check, result, value, note]."""
+    rows: list[list[Any]] = []
+    subject, body = str(c.get("subject") or ""), str(c.get("body") or "")
+    rows.append(["subject_length", "pass" if len(subject) < SUBJECT_MAX else "warning", len(subject),
+                 f"under {SUBJECT_MAX}"])
+    words = len(_body_words(body))
+    rows.append(["body_words", "pass" if BODY_WORDS[0] <= words <= BODY_WORDS[1] else "warning", words,
+                 f"{BODY_WORDS[0]}-{BODY_WORDS[1]}"])
+    dashes = sum(html.unescape(t).count(d) for t in (subject, body) for d in _DASHES)
+    rows.append(["no_long_dashes", "warning" if dashes else "pass", dashes, "em/en dashes in subject or body"])
+    links = [html.unescape(a or b).strip() for a, b in _HREF.findall(body)]
+    untracked = [l for l in links if l.lower().startswith(("http://", "https://")) and not l.endswith("@TrackLink")]
+    rows.append(["links_tracked", "warning" if untracked else "pass", len(untracked), "links without @TrackLink"])
+    asks = sorted({_ask(attrs) for attrs, inner in _ANCHOR.findall(body)
+                   if re.search(r"background", attrs, re.I)
+                   or re.search(r"class\s*=\s*[\"'][^\"']*(button|btn)", attrs, re.I) or "<img" in inner.lower()})
+    rows.append(["one_button", "warning" if len(asks) > 1 else "pass", len(asks),
+                 ", ".join(asks) or "no buttons"])
+    rows.append(["signoff", "pass" if _SIGNOFF.search(body.strip()) else "warning", None, "ends with Best,<br>Team Destiny"])
+    unsub = "UnsubscribeURL" in body or "UnsubscribeURL" in template
+    rows.append(["unsubscribe_link", "pass" if unsub else "block", None, "UnsubscribeURL in body or template"])
+    leftover = sorted({m.lower() for m in _LEFTOVER.findall(body + " " + subject)})
+    rows.append(["no_leftover_text", "warning" if leftover else "pass", ", ".join(leftover) or 0, "TODO/lorem/TBD"])
+    return rows
+
+
+def _campaign_rates(c: dict[str, Any], until: datetime) -> dict[str, Any]:
+    """Unsubscribe and complaint numbers for one sent campaign."""
+    sent = int(c.get("sent") or 0)
+    lids = [l["id"] for l in c.get("lists") or [] if l.get("id")]
+    unsubs = _count(f"EXISTS(SELECT 1 FROM subscriber_lists sl WHERE sl.subscriber_id={_SUB}.id "
+                    f"AND sl.list_id IN({_ids_sql(lids)}) AND sl.status='unsubscribed' "
+                    f"AND sl.updated_at>={_ts_sql(c['started_at'])} AND sl.updated_at<'{_iso(until)}')") if lids else 0
+    split = _bounce_split(int(c["id"]), sent)
+    return {"id": c["id"], "sent": sent, "unsubs": unsubs, "unsub_rate": _pct(unsubs, sent),
+            "complaints": split["complaints"], "complaint_rate": _pct(split["complaints"], sent),
+            "real_hard": split["real_hard"], "soft": split["soft"], "ses": split["ses_validation_suppressed"]}
+
+
+def _over(part: int, whole: int, limit_pct: float) -> bool:
+    """part/whole > limit, exactly (never on a rounded rate)."""
+    return whole > 0 and part * 100 > limit_pct * whole
+
+
+def _complaint_result(r: dict[str, Any]) -> str:
+    if r["complaints"] and (r["sent"] < COMPLAINT_SMALL_LIST or _over(r["complaints"], r["sent"], COMPLAINT_MAX_RATE)):
+        return "block"
+    return "pass"
+
+
+def _worst(results: list[str]) -> str:
+    return "block" if "block" in results else "warning" if "warning" in results else "pass"
+
+
+@mcp.tool(structured_output=False)
+def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_limit: int = 5,
+                  include_query: bool = False) -> str:
+    """Pre-send gate: pass / warning / block per check, with numbers. Changes nothing.
+
+    Audience: do-not-send lists; rule 1 (new addresses: prior send day's real
+    hard bounce rate <= 2%, SES drops and soft reported apart); rule 2
+    (previously mailed people who bounced); rule 4 (complaints > 0.1%, or any
+    on a send under 1,000); per-person caps (72 h, 3 in 14 days, resting);
+    mailcheck, typo domains, role addresses. With campaign_id also: lists
+    match, send_at in the future, daily volume (+/-12 h incl. this send) under
+    48,500, rule 3 (unsubscribes in its seq: sequence: one send over 2% warns,
+    two in a row block), copy (subject < 60 chars, 60-100 visible words, no
+    em/en dashes, all links @TrackLink, one ask per email (store badges count
+    as one), "Best,<br>Team Destiny", nobody on the audience already got this
+    subject, unsubscribe link, template compiles, attributes present for
+    sample subscribers) and a test of the current version sent after the last
+    edit (advisory for campaigns already scheduled).
+    """
+    ids = sorted({int(i) for i in list_ids})
+    if not ids:
+        raise _fail("no lists given", "pass list_ids, e.g. [17, 18]")
+    lists = {i: _request("GET", f"/api/lists/{i}") for i in ids}
+    camp = _request("GET", f"/api/campaigns/{int(campaign_id)}") if campaign_id is not None else None
+    cid = int(campaign_id) if campaign_id is not None else None
+    now = datetime.now(timezone.utc)
+    at = _dt(camp.get("send_at")) if camp and camp.get("send_at") else now
+    checks: list[list[Any]] = []
+
+    # Lists that must never be mailed.
+    for i, l in lists.items():
+        name, tags = str(l.get("name", "")).strip(), l.get("tags") or []
+        if name in DO_NOT_SEND_LIST_NAMES or DO_NOT_MAIL_TAG in tags:
+            checks.append(["do_not_send_list", "block", i, name])
+        elif "do not send" in name.lower():
+            checks.append(["do_not_send_name", "warning", i, name])
+
+    L = _ids_sql(ids)
+    single = [i for i, l in lists.items() if l.get("optin") != "double"]
+    double = [i for i, l in lists.items() if l.get("optin") == "double"]
+    on = f"SELECT 1 FROM subscriber_lists sl WHERE sl.subscriber_id={_SUB}.id"
+    conds = ([f"(sl.list_id IN({_ids_sql(single)}) AND sl.status<>'unsubscribed')"] if single else []) + \
+            ([f"(sl.list_id IN({_ids_sql(double)}) AND sl.status='confirmed')"] if double else [])
+    sendable_q = f"{_SUB}.status='enabled' AND EXISTS({on} AND ({' OR '.join(conds)}))"
+    mailed_q = f"EXISTS({_received(_iso(at), None, cid)})"
+    members = _count(f"EXISTS({on} AND sl.list_id IN({L}))")
+    sendable = _count(sendable_q)
+    new = _count(f"{sendable_q} AND NOT {mailed_q}")
+    audience = {"members": members, "sendable": sendable, "new": new, "mailed_before": sendable - new}
+
+    campaigns = _all_campaigns()
+    sent_before = sorted((c for c in campaigns if c.get("started_at") and c.get("id") != cid
+                          and _dt(c["started_at"]) < at), key=lambda c: c["started_at"])
+
+    # The prior send day: the 24 hours up to the most recent send before this one.
+    prior_day: list[dict[str, Any]] = []
+    if sent_before:
+        last = _dt(sent_before[-1]["started_at"])
+        prior_day = [_campaign_rates(c, at) for c in sent_before
+                     if _dt(c["started_at"]) > last - timedelta(hours=24)]
+
+    # Rule 1: only when there are new addresses -> prior send day's real hard rate.
+    if new and prior_day:
+        sent_n = sum(r["sent"] for r in prior_day)
+        hard, soft, ses = (sum(r[k] for r in prior_day) for k in ("real_hard", "soft", "ses"))
+        rate = _pct(hard, sent_n) or 0.0
+        checks.append(["new_batch_hard_rate", "block" if _over(hard, sent_n, NEW_BATCH_MAX_HARD_RATE) else "pass", rate,
+                       f"{hard}/{sent_n} real hard on {last:%b %-d} ({len(prior_day)} sends); "
+                       f"soft {soft} and SES drops {ses} not counted"])
+    else:
+        checks.append(["new_batch_hard_rate", "pass", None, "no new addresses" if not new else "no earlier sends"])
+
+    # Rule 2: previously mailed people who bounced must not be in the audience.
+    bounced = _count(f"{sendable_q} AND {mailed_q} AND EXISTS(SELECT 1 FROM bounces b WHERE b.subscriber_id={_SUB}.id)")
+    checks.append(["no_prior_bouncers", "block" if bounced else "pass", bounced, "mailed before and bounced (hard or soft)"])
+
+    # Rules 3 and 4 need the sequence.
+    seq = _seq_of(camp) if camp else None
+    prev: list[dict[str, Any]] = []
+    if seq:
+        in_seq = sorted((c for c in campaigns if seq in (c.get("tags") or []) and c.get("started_at")
+                         and c.get("id") != cid and _dt(c["started_at"]) < at), key=lambda c: c["started_at"])
+        bounds = [_dt(c["started_at"]) for c in in_seq[1:]] + [at]
+        prev = [_campaign_rates(c, b) for c, b in zip(in_seq, bounds)]
+    if camp:
+        if not seq:
+            checks.append(["sequence", "warning", None, "no seq: tag, so unsubscribe rule 3 can't run"])
+        elif prev:
+            hot = [_over(p["unsubs"], p["sent"], UNSUB_WARN_RATE) for p in prev]
+            res = "block" if len(hot) >= 2 and all(hot[-2:]) else "warning" if hot[-1] else "pass"
+            checks.append(["sequence_unsubs", res, prev[-1]["unsub_rate"],
+                           f"{seq} send {len(prev) + 1}; previous sends: " +
+                           ", ".join(f"#{p['id']} {p['unsub_rate'] or 0}%" for p in prev[-3:])])
+        else:
+            checks.append(["sequence_unsubs", "pass", None, f"{seq} send 1"])
+
+    # Rule 4: complaints on the previous send in the sequence and the prior send day.
+    judged = {r["id"]: r for r in (prev[-1:] + prior_day)}
+    bad = [r for r in judged.values() if _complaint_result(r) == "block"]
+    checks.append(["complaints", "block" if bad else "pass", sum(r["complaints"] for r in judged.values()),
+                   "; ".join(f"#{r['id']} {r['complaints']}/{r['sent']}" for r in bad) or
+                   f"checked {sorted(judged)}" if judged else "no earlier sends to check"])
+
+    # Per-person caps.
+    for name, cond in _caps(at, cid).items():
+        n = _count(f"{sendable_q} AND ({cond})")
+        checks.append([name, "block" if n else "pass", n, "people to exclude"])
+
+    # Address quality.
+    mc = {st: _count(f"{sendable_q} AND {_MC}='{st}'") for st in ("invalid", "risky")}
+    checks.append(["mailcheck", "warning" if any(mc.values()) else "pass", mc["invalid"] + mc["risky"],
+                   f"invalid {mc['invalid']}, risky {mc['risky']}"])
+    typo_page = _request("GET", "/api/subscribers", params={
+        "query": f"{sendable_q} AND {_TYPO}", "per_page": max(1, min(sample_limit, 20))})
+    typos = int(typo_page.get("total", 0))
+    checks.append(["typo_domains", "warning" if typos else "pass", typos,
+                   ", ".join(str(s.get("email")) for s in typo_page.get("results") or []) or "review, never blocklist"])
+    roles = _count(f"{sendable_q} AND {_ROLE}")
+    checks.append(["role_addresses", "warning" if roles else "pass", roles, "info@, support@ ..."])
+
+    out: dict[str, Any] = {"audience": audience}
+    if camp:
+        out["campaign"] = {"id": cid, "status": camp.get("status"), "sequence": seq}
+        camp_lists = sorted(l["id"] for l in camp.get("lists") or [] if l.get("id"))
+        checks.append(["lists_match", "pass" if camp_lists == ids else "block", camp_lists, f"audited {ids}"])
+        if not camp.get("send_at"):
+            checks.append(["send_at_future", "warning", None, "not scheduled: request_send would send now"])
+        else:
+            out["campaign"]["send_at"] = _when(camp["send_at"])
+            checks.append(["send_at_future", "pass" if at > now else "block", _iso(at), ""])
+            local = at.astimezone(SEND_TZ)
+            if (local.hour, local.minute) != (7, 30) and _spans_countries(sendable_q):
+                checks.append(["send_time", "warning", f"{local:%H:%M %Z}", "lists span countries; not 7:30 AM PST"])
+
+        # Rule 10: everything sending in the 24 hours around send_at, plus this one.
+        lo, hi = at - timedelta(hours=12), at + timedelta(hours=12)
+        volume, parts = sendable, [f"this {sendable}"]
+        for c in campaigns:
+            if c.get("id") == cid:
+                continue
+            if c.get("status") == "scheduled" and c.get("send_at") and lo <= _dt(c["send_at"]) <= hi:
+                lids = [l["id"] for l in c.get("lists") or [] if l.get("id")]
+                n = _count(f"{_SUB}.status='enabled' AND EXISTS({on} AND sl.list_id IN({_ids_sql(lids)}) "
+                           "AND sl.status<>'unsubscribed')") if lids else 0
+            elif c.get("started_at") and lo <= _dt(c["started_at"]) <= hi:
+                n = int(c.get("to_send") or 0) if c.get("status") == "running" else int(c.get("sent") or 0)
+            else:
+                continue
+            volume += n
+            parts.append(f"#{c['id']} {n}")
+        checks.append(["daily_volume", "pass" if volume < DAILY_VOLUME_LIMIT else "block", volume,
+                       f"limit {DAILY_VOLUME_LIMIT}: " + ", ".join(parts)])
+
+        template = ""
+        if camp.get("template_id"):
+            template = str(_request("GET", f"/api/templates/{int(camp['template_id'])}").get("body") or "")
+        if not str(camp.get("subject") or "").strip():
+            checks.append(["subject_set", "block", None, "subject is empty"])
+        checks += _copy_checks(camp, template, campaigns)
+        # Nobody should see the same subject twice. Batches of one sequence may
+        # share a subject; only people who already received it count.
+        subject = str(camp.get("subject") or "").strip()
+        same = [int(c["id"]) for c in campaigns if c.get("id") != cid
+                and str(c.get("subject") or "").strip() == subject and c.get("status") != "draft"]
+        seen = _count(f"{sendable_q} AND EXISTS({_received(_iso(at), None, cid)} AND c.id IN({_ids_sql(same)}))") \
+            if same and subject else 0
+        checks.append(["subject_unseen", "warning" if seen else "pass", seen,
+                       f"already got this subject (campaigns {same})" if same else "subject never used"])
+        try:
+            _request("POST", f"/api/campaigns/{cid}/preview", raw=True)
+            checks.append(["template_renders", "pass", None, ""])
+        except ToolError as exc:
+            checks.append(["template_renders", "block", None, str(exc)[:160]])
+        keys = sorted({a or b for a, b in _ATTR_KEY.findall(str(camp.get("body") or "") + template)})
+        if keys:
+            sample = _request("GET", "/api/subscribers", params={"query": sendable_q, "per_page": max(1, sample_limit)})
+            people = sample.get("results") or []
+            missing = sum(1 for p in people for k in keys if (p.get("attribs") or {}).get(k) in (None, ""))
+            checks.append(["attributes_render", "warning" if missing else "pass", missing,
+                           f"{', '.join(keys)} across {len(people)} sample subscribers"])
+
+        # Rule 12: a test of THIS version went to the configured test address.
+        test, wanted = _last_test(cid), set(_test_recipients_or_empty())
+        ok = bool(test and test["fingerprint"] == _fingerprint(camp) and wanted and wanted <= set(test["to"]))
+        approved = camp.get("status") in ("scheduled", "running")  # already went through approval
+        checks.append(["test_sent", "pass" if ok else "warning" if approved else "block",
+                       test["at"] if test else None,
+                       "current version" if ok else
+                       "no recorded test; advisory, already scheduled" if approved else "send_test after the last edit"])
+
+    verdict = _worst([r[1] for r in checks])
+    out = {"verdict": verdict, **out,
+           "checks": {"columns": ["check", "result", "value", "note"],
+                      "rows": sorted(checks, key=lambda r: {"block": 0, "warning": 1, "pass": 2}[r[1]])}}
+    if include_query:
+        out["sendable_query"] = sendable_q
+    return _out(out, untrusted=True)
+
+
+def _test_recipients_or_empty() -> list[str]:
+    try:
+        return _test_recipients()
+    except ToolError:
+        return []
+
+
+def _seq_positions(campaigns: list[dict[str, Any]]) -> dict[int, int]:
+    """Campaign id -> 1-based position within its seq: sequence, by send time."""
+    by_seq: dict[str, list[dict[str, Any]]] = {}
+    for c in campaigns:
+        seq = _seq_of(c)
+        if seq and c.get("status") != "draft":
+            by_seq.setdefault(seq, []).append(c)
+    out: dict[int, int] = {}
+    for items in by_seq.values():
+        items.sort(key=lambda c: str(c.get("started_at") or c.get("send_at") or c.get("created_at") or ""))
+        out.update({int(c["id"]): n for n, c in enumerate(items, 1)})
+    return out
+
+
 REPORT_STATUSES = ("running", "finished", "paused", "cancelled")
 # New columns are appended so positions of the original ones never change.
 REPORT_COLUMNS = ["id", "name", "started_at", "sent", "opens", "clicks", "open_rate", "click_rate",
                   "click_to_open", "bounces_hard", "bounces_soft", "unsubscribes",
-                  "ses_dropped", "real_hard", "soft", "complaints", "real_bounce_rate", "real_hard_rate"]
+                  "ses_dropped", "real_hard", "soft", "complaints", "real_bounce_rate", "real_hard_rate",
+                  "sequence", "seq_pos"]
 
 
 def _pct(part: int | None, whole: int | None) -> float | None:
@@ -1802,8 +2145,9 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
     decimal), hard and soft bounces (subscribers, as listmonk labels them),
     unsubscribes since send, then the SES split from bounce records:
     ses_dropped (SES validation drops), real_hard, soft, complaints,
-    real_bounce_rate (real hard + soft) and real_hard_rate -- the 2% follow-up
-    rule uses real_hard_rate. No bodies, no daily series
+    real_bounce_rate (real hard + soft) and real_hard_rate (the 2% new-batch
+    rule), then sequence (its seq: tag) and seq_pos (send 1, 2, 3 ...). No
+    bodies, no daily series
     (get_campaign_analytics detail="daily"); details via bounce_breakdown.
     """
     wanted = status or ["running", "finished"]
@@ -1815,6 +2159,7 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
     data = _request("GET", "/api/campaigns", params={
         "status": wanted, "per_page": 50, "no_body": "true", "order_by": "created_at", "order": "desc"})
     tracking = _tracking_on()
+    positions = _seq_positions(_all_campaigns())
     rows = []
     for c in data.get("results") or []:
         started = c.get("started_at")
@@ -1833,11 +2178,12 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
                         f"AND sl.list_id IN({_ids_sql(lids)}) AND sl.status='unsubscribed' "
                         f"AND sl.updated_at>{_ts_sql(started)})") if lids else 0
         split = _bounce_split(cid, sent)
+        seq = _seq_of(c)
         rows.append([cid, c.get("name"), _iso(started), sent, opens, clicks, _pct(opens, sent),
                      _pct(clicks, sent), _pct(clicks, opens), bounce["'hard','complaint'"],
                      bounce["'soft'"], unsubs, split["ses_validation_suppressed"], split["real_hard"],
                      split["soft"], split["complaints"], split["real_bounce_rate"],
-                     split["real_hard_rate"]])
+                     split["real_hard_rate"], seq, positions.get(cid) if seq else None])
     out: dict[str, Any] = {"days": days, "campaigns": len(rows), "columns": REPORT_COLUMNS, "rows": rows}
     if not tracking:
         out["note"] = "individual subscriber tracking is off: unique opens/clicks unavailable"
