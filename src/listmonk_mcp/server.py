@@ -22,6 +22,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -80,6 +81,9 @@ UNTRUSTED_NOTE = (
 )
 
 mcp = MCPServer("listmonk")
+# httpx logs every request URL at INFO, and some URLs carry email addresses
+# (exact-address lookups). Keep addresses out of the logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def _check_token(value: str, source: str) -> str:
@@ -1637,12 +1641,154 @@ def _spans_countries(sendable_q: str) -> bool:
 
 
 REPORT_STATUSES = ("running", "finished", "paused", "cancelled")
+# New columns are appended so positions of the original ones never change.
 REPORT_COLUMNS = ["id", "name", "started_at", "sent", "opens", "clicks", "open_rate", "click_rate",
-                  "click_to_open", "bounces_hard", "bounces_soft", "unsubscribes"]
+                  "click_to_open", "bounces_hard", "bounces_soft", "unsubscribes",
+                  "ses_dropped", "real_hard", "soft", "complaints", "real_bounce_rate"]
 
 
 def _pct(part: int | None, whole: int | None) -> float | None:
     return round(part * 100 / whole, 1) if part is not None and whole else None
+
+
+# --- Bounce breakdown -----------------------------------------------------------
+# With SES-managed validation on, SES drops sends to addresses it judges
+# undeliverable and reports them as Permanent / EmailValidationSuppressed. Those
+# don't count toward the SES reputation bounce rate, but listmonk records them as
+# hard bounces like any other. This splits them out.
+#
+# Shape seen in production (Dec 2026, campaigns 15-17): bounce.meta is the SES
+# notification as a parsed object, {notificationType, mail, bounce}. Also
+# accepted: the same as a JSON string, and an SNS envelope whose "Message" holds
+# it. Anything else is counted as unparsed -- never dropped.
+
+BOUNCE_PAGE = 1000          # listmonk accepts up to this per page
+BOUNCE_MAX_PAGES = 50
+BOUNCE_ADDRESS_CAP = 200
+SES_VALIDATION_SUBTYPE = "EmailValidationSuppressed"
+BOUNCE_CATEGORIES = ("ses_validation_suppressed", "real_hard", "soft", "undetermined", "complaints", "unparsed")
+_SES_KEYS = frozenset({"notificationType", "eventType", "bounce", "complaint"})
+
+
+def _ses_event(meta: Any) -> dict[str, Any] | None:
+    """The SES notification inside a bounce record's meta, or None if unreadable."""
+    m = meta
+    for _ in range(4):  # unwrap: JSON string -> SNS envelope -> Message string -> object
+        if isinstance(m, (str, bytes)):
+            try:
+                m = json.loads(m)
+            except ValueError:
+                return None
+            continue
+        if isinstance(m, dict) and "Message" in m and not (_SES_KEYS & m.keys()):
+            m = m["Message"]
+            continue
+        break
+    return m if isinstance(m, dict) and (_SES_KEYS & m.keys()) else None
+
+
+def _classify_bounce(record: dict[str, Any]) -> tuple[str, str | None]:
+    """(category, subtype) for one listmonk bounce record."""
+    ev = _ses_event(record.get("meta"))
+    if ev is None:
+        return "unparsed", None
+    kind = str(ev.get("notificationType") or ev.get("eventType") or "")
+    if kind == "Complaint" or (not kind and isinstance(ev.get("complaint"), dict)):
+        complaint = ev.get("complaint") if isinstance(ev.get("complaint"), dict) else {}
+        return "complaints", str(complaint.get("complaintFeedbackType") or "unspecified")
+    bounce = ev.get("bounce") if isinstance(ev.get("bounce"), dict) else None
+    if bounce is None or kind not in ("Bounce", ""):
+        return "undetermined", kind or None
+    btype, subtype = bounce.get("bounceType"), str(bounce.get("bounceSubType") or "unspecified")
+    if btype == "Permanent":
+        return ("ses_validation_suppressed" if subtype == SES_VALIDATION_SUBTYPE else "real_hard"), subtype
+    if btype == "Transient":
+        return "soft", subtype
+    return "undetermined", subtype
+
+
+def _bounce_records(campaign_id: int) -> tuple[list[dict[str, Any]], bool]:
+    """Every bounce record for a campaign (all pages). Returns (records, truncated)."""
+    records: list[dict[str, Any]] = []
+    for page in range(1, BOUNCE_MAX_PAGES + 1):
+        data = _request("GET", "/api/bounces", params={
+            "campaign_id": int(campaign_id), "per_page": BOUNCE_PAGE, "page": page})
+        batch = data.get("results") or []
+        records += batch
+        if not batch or len(records) >= int(data.get("total", 0)):
+            return records, False
+    return records, True
+
+
+def _bounce_split(campaign_id: int, sent: int, addresses: bool = False) -> dict[str, Any]:
+    records, truncated = _bounce_records(campaign_id)
+    counts = dict.fromkeys(BOUNCE_CATEGORIES, 0)
+    subtypes: dict[str, dict[str, int]] = {"real_hard": {}, "soft": {}, "complaints": {}}
+    listmonk: dict[str, int] = {}
+    emails: dict[str, list[str]] = {}
+    for r in records:
+        category, subtype = _classify_bounce(r)
+        counts[category] += 1
+        if category in subtypes and subtype:
+            subtypes[category][subtype] = subtypes[category].get(subtype, 0) + 1
+        listmonk[str(r.get("type"))] = listmonk.get(str(r.get("type")), 0) + 1
+        if addresses and len(emails.setdefault(category, [])) < BOUNCE_ADDRESS_CAP:
+            emails[category].append(str(r.get("email", "")))
+    out: dict[str, Any] = {
+        **counts,
+        "real_hard_by_subtype": subtypes["real_hard"],
+        "soft_by_subtype": subtypes["soft"],
+        "complaints_by_type": subtypes["complaints"],
+        "real_bounce_rate": _pct(counts["real_hard"] + counts["soft"], sent),
+        "real_hard_rate": _pct(counts["real_hard"], sent),
+        "records": len(records),
+        "listmonk_types": listmonk,  # listmonk's own hard/soft/complaint labels, for reconciliation
+    }
+    if truncated:
+        out["truncated"] = f"stopped after {BOUNCE_MAX_PAGES * BOUNCE_PAGE} records"
+    if addresses:
+        out["addresses"] = emails
+    return out
+
+
+@mcp.tool(structured_output=False)
+def bounce_breakdown(campaign_ids: list[int] | None = None, days: int = 7,
+                     include_addresses: bool = False) -> str:
+    """Split each campaign's bounces into SES validation drops vs real bounces.
+
+    With SES-managed validation, SES drops sends it judges undeliverable and
+    reports them as Permanent/EmailValidationSuppressed; they don't hurt SES
+    reputation, but listmonk counts them as hard bounces. Per campaign: sent,
+    ses_validation_suppressed, real_hard (+ by subtype), soft (+ by subtype),
+    undetermined, complaints, unparsed (meta that couldn't be read -- counted,
+    never dropped), real_bounce_rate = (real_hard + soft) / sent and
+    real_hard_rate, as % with one decimal. Use real_bounce_rate for the 2% rule.
+
+    campaign_ids defaults to campaigns started in the last `days` (default 7).
+    include_addresses=true adds the emails per category (max 200 each).
+    Read-only.
+    """
+    if campaign_ids:
+        ids = sorted({int(i) for i in campaign_ids})
+        if len(ids) > 20:
+            raise _fail("more than 20 campaigns", "pass at most 20 campaign_ids, or use days")
+        camps = [_request("GET", f"/api/campaigns/{i}") for i in ids]
+    else:
+        days = max(1, min(int(days), 90))
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        listing = _request("GET", "/api/campaigns", params={
+            "per_page": 50, "no_body": "true", "order_by": "created_at", "order": "desc"})
+        camps = [c for c in listing.get("results") or []
+                 if c.get("started_at") and datetime.fromisoformat(c["started_at"].replace("Z", "+00:00")) >= since]
+    rows = []
+    for c in camps:
+        sent = int(c.get("sent") or 0)
+        rows.append({"id": c.get("id"), "name": c.get("name"), "sent": sent,
+                     **_bounce_split(int(c["id"]), sent, include_addresses)})
+    out: dict[str, Any] = {"campaigns": rows}
+    if not campaign_ids:
+        out = {"days": days, **out}
+    return _out(out, untrusted=include_addresses)
 
 
 @mcp.tool(structured_output=False)
@@ -1651,8 +1797,11 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
 
     Default statuses: running, finished. Columns: id, name, started_at, sent,
     unique opens, unique clicks, open/click/click-to-open rates (%, one
-    decimal), hard and soft bounces, unsubscribes since send. No bodies, no
-    daily series (use get_campaign_analytics detail="daily" for that).
+    decimal), hard and soft bounces (subscribers, as listmonk labels them),
+    unsubscribes since send, then the SES split from bounce records:
+    ses_dropped (SES validation drops), real_hard, soft, complaints and
+    real_bounce_rate -- use that for the 2% rule. No bodies, no daily series
+    (get_campaign_analytics detail="daily"); details via bounce_breakdown.
     """
     wanted = status or ["running", "finished"]
     bad = [s for s in wanted if s not in REPORT_STATUSES]
@@ -1680,9 +1829,11 @@ def campaign_report(days: int = 7, status: list[str] | None = None) -> str:
         unsubs = _count(f"EXISTS(SELECT 1 FROM subscriber_lists sl WHERE sl.subscriber_id={_SUB}.id "
                         f"AND sl.list_id IN({_ids_sql(lids)}) AND sl.status='unsubscribed' "
                         f"AND sl.updated_at>{_ts_sql(started)})") if lids else 0
+        split = _bounce_split(cid, sent)
         rows.append([cid, c.get("name"), _iso(started), sent, opens, clicks, _pct(opens, sent),
                      _pct(clicks, sent), _pct(clicks, opens), bounce["'hard','complaint'"],
-                     bounce["'soft'"], unsubs])
+                     bounce["'soft'"], unsubs, split["ses_validation_suppressed"], split["real_hard"],
+                     split["soft"], split["complaints"], split["real_bounce_rate"]])
     out: dict[str, Any] = {"days": days, "campaigns": len(rows), "columns": REPORT_COLUMNS, "rows": rows}
     if not tracking:
         out["note"] = "individual subscriber tracking is off: unique opens/clicks unavailable"

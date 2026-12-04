@@ -131,6 +131,14 @@ class FakeListmonk:
             if lid not in self.lists:
                 raise ToolError('listmonk returned 404: {"message":"List not found"}')
             return self.lists[lid]
+        if method == "GET" and path == "/api/bounces":
+            ses = {"hard": {"notificationType": "Bounce", "bounce": {"bounceType": "Permanent", "bounceSubType": "General"}},
+                   "soft": {"notificationType": "Bounce", "bounce": {"bounceType": "Transient", "bounceSubType": "MailboxFull"}},
+                   "complaint": {"notificationType": "Complaint", "complaint": {}}}
+            rows = self.db.execute("SELECT subscriber_id, type FROM bounces WHERE campaign_id=?",
+                                   (int(params["campaign_id"]),)).fetchall()
+            recs = [{"subscriber_id": s, "type": t, "meta": ses[t]} for s, t in rows]
+            return {"results": recs if params.get("page", 1) == 1 else [], "total": len(recs)}
         if method == "GET" and re.fullmatch(r"/api/templates/\d+", path):
             return self.templates[int(path.rsplit("/", 1)[1])]
         if method == "PUT" and path == "/api/subscribers/query/lists":
@@ -461,6 +469,8 @@ def test_report_rows_and_rates(audience, monkeypatch):
     assert row["id"] == 1 and row["sent"] == 7 and row["opens"] == 3 and row["clicks"] == 2
     assert row["open_rate"] == 42.9 and row["click_rate"] == 28.6 and row["click_to_open"] == 66.7
     assert row["bounces_hard"] == 1 and row["unsubscribes"] == 2
+    assert (row["ses_dropped"], row["real_hard"], row["soft"], row["complaints"]) == (0, 1, 0, 0)
+    assert row["real_bounce_rate"] == 14.3  # 1 of 7
 
 
 def test_report_rejects_unknown_status(lm):

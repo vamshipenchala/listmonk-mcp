@@ -132,6 +132,21 @@ tests execute it against an in-memory copy of listmonk's tables, so they
 check what it selects (including traps like `NOT IN` returning nothing when a
 click row has no subscriber id).
 
+**Bounces are split by what actually happened.** With SES-managed
+validation on, SES silently drops sends to addresses it judges undeliverable
+and reports them as Permanent / `EmailValidationSuppressed`. Those don't count
+against SES reputation, but listmonk records them as hard bounces like any
+other -- so a "bounces over 2%" rule would fire on SES's own housekeeping.
+`bounce_breakdown` reads each bounce record's SES notification and splits
+validation drops from real hard bounces (by subtype), soft bounces (by
+subtype), complaints and undetermined. The parser was built from the records
+production actually stores (a parsed notification object) and also accepts a
+JSON string or a raw SNS envelope; anything it can't read is counted as
+`unparsed`, never dropped, and the per-campaign totals reconcile with
+listmonk's own hard/soft labels. `campaign_report` gains the same split as
+extra columns (`ses_dropped`, `real_hard`, `soft`, `complaints`,
+`real_bounce_rate`), appended so existing columns keep their positions.
+
 **Test sends can't become a mailer.** listmonk's test endpoint sends whatever
 subject and body it's handed, to any existing subscriber. `send_test` takes no
 content — it sends the campaign exactly as saved — and only to addresses in a
@@ -176,7 +191,7 @@ TLS is via Let's Encrypt with automatic renewal.
 | | `add_matching_to_list` *(≤500, reminder lists only)* | |
 | | `blocklist_emails` *(≤50 exact addresses)* | |
 | | `send_test` *(saved campaign → configured test address only)* | |
-| `campaign_followup`, `presend_audit`, `campaign_report` | | |
+| `campaign_followup`, `presend_audit`, `campaign_report`, `bounce_breakdown` | | |
 | `get_import_status` | `import_subscribers` *(≤5,000 rows, subscribe-only)* | |
 | | `create_import_upload`, `import_uploaded_file` *(CSV/ZIP ≤50 MB via one-time link)* | |
 
@@ -206,7 +221,7 @@ sudo certbot --nginx -d <your-host>
 uv run pytest -q
 ```
 
-193 tests, no network needed. A fake listmonk records every call, so the tests
+219 tests, no network needed. A fake listmonk records every call, so the tests
 prove *which credential* made each request and that nothing is written before
 approval. They cover: no tool can send or schedule (and the refusal reason
 reaches Claude); only pause/unschedule ever load the send credential, and every
