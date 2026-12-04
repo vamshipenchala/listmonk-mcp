@@ -375,7 +375,7 @@ def test_same_subject_for_another_batch_is_fine(audit):
     audit.campaign(35, [24], started_at="2026-12-08T15:30:00Z", sent=50, subject="A fresh subject",
                    tags=["seq:test-seq"])
     r = check(run(list_ids=[21], campaign_id=33), "subject_unseen")
-    assert (r["result"], r["value"]) == ("pass", 0)
+    assert (r["result"], r["value"]) == ("pass", 0) and "nobody here got them" in r["note"]
 
 
 def test_subject_match_ignores_drafts(audit):

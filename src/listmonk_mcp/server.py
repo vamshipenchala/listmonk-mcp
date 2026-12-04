@@ -1928,8 +1928,9 @@ def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_li
                 and str(c.get("subject") or "").strip() == subject and c.get("status") != "draft"]
         seen = _count(f"{sendable_q} AND EXISTS({_received(_iso(at), None, cid)} AND c.id IN({_ids_sql(same)}))") \
             if same and subject else 0
-        checks.append(["subject_unseen", "warning" if seen else "pass", seen,
-                       f"already got this subject (campaigns {same})" if same else "subject never used"])
+        note = (f"{seen} here already got it (campaigns {same})" if seen else
+                f"shared with campaigns {same}; nobody here got them" if same else "subject never used")
+        checks.append(["subject_unseen", "warning" if seen else "pass", seen, note])
         try:
             _request("POST", f"/api/campaigns/{cid}/preview", raw=True)
             checks.append(["template_renders", "pass", None, ""])
