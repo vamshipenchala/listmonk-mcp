@@ -200,7 +200,9 @@ def audit(lm):
     for sid in range(1, 6):
         lm.sub(sid, f"new{sid}@x.com"); lm.member(sid, 20)
     for sid in range(6, 9):
-        lm.sub(sid, f"old{sid}@x.com"); lm.member(sid, 21); lm.member(sid, 22)
+        lm.sub(sid, f"old{sid}@x.com", attribs={"mailcheck": {"status": "valid",
+                                                              "checked_at": "2026-12-01T00:00:00+00:00"}})
+        lm.member(sid, 21); lm.member(sid, 22)
     lm.campaign(30, [22], started_at="2026-12-05T15:30:00Z", sent=100, name="Prior day send")
     lm.campaign(33, [21], status="scheduled", send_at=SEND_AT, created_at="2026-12-09T00:00:00Z",
                 subject="A fresh subject", body=GOOD_BODY, tags=["cmo", "seq:test-seq"])
@@ -219,19 +221,43 @@ def run(**kw):
 # --- Rule 1: bounce gate for new batches --------------------------------------
 
 
-def test_rule1_new_batch_blocked_by_prior_day_hard_rate(audit):
-    for sid in range(100, 103):                       # 3 real hard of 100 = 3%
-        audit.sub(sid, f"h{sid}@x.com"); audit.bounce(sid, "hard", 30)
-    for sid in range(110, 120):                       # SES drops and soft never count
+def hard_bounces(lm, cid, n, start=100):
+    for sid in range(start, start + n):
+        lm.sub(sid, f"h{sid}@x.com"); lm.bounce(sid, "hard", cid)
+
+
+@pytest.mark.parametrize("hard,result", [(2, "pass"), (3, "warning"), (5, "warning"), (6, "block")])
+def test_rule1_judges_a_validated_prior_send(audit, hard, result):
+    """Campaign 30's recipients were mailbox-checked on Dec 1, before it went out on Dec 5."""
+    hard_bounces(audit, 30, hard)                       # of 100 sent
+    for sid in range(110, 120):                          # SES drops and soft never count
         audit.sub(sid, f"s{sid}@x.com"); audit.bounce(sid, "ses" if sid < 115 else "soft", 30)
     r = check(run(list_ids=[20]), "new_batch_hard_rate")
-    assert (r["result"], r["value"]) == ("block", 3.0)
-    assert "soft 5 and SES drops 5 not counted" in r["note"]
+    assert (r["result"], r["value"]) == (result, float(hard))
+    assert f"#30 {hard}/100" in r["note"]
 
 
-def test_rule1_two_percent_is_allowed(audit):
-    for sid in (100, 101):
-        audit.sub(sid, f"h{sid}@x.com"); audit.bounce(sid, "hard", 30)
+def test_rule1_ignores_a_send_that_was_not_validated(audit):
+    """Dec 4 for real: 24 of 428 hard-bounced (5.6%), but nobody had checked those
+    addresses before the send. That is a validation gap, not a reason to block."""
+    audit.campaigns[30].update(sent=428)
+    audit.db.execute("UPDATE subscribers SET attribs='{\"mailcheck\":{\"status\":\"unknown\"}}' WHERE id IN (6,7,8)")
+    hard_bounces(audit, 30, 24)
+    r = check(run(list_ids=[20]), "new_batch_hard_rate")
+    assert r["result"] == "pass" and r["value"] is None
+    assert "not validated when sent, so not judged: #30 24/428 = 5.6%" in r["note"]
+
+
+def test_rule1_results_written_after_the_send_do_not_count_as_validation(audit):
+    audit.db.execute("UPDATE subscribers SET attribs=json_set(attribs,'$.mailcheck.checked_at','2026-12-06T00:00:00+00:00') "
+                     "WHERE id IN (6,7,8)")                 # checked the day AFTER campaign 30
+    hard_bounces(audit, 30, 10)
+    assert check(run(list_ids=[20]), "new_batch_hard_rate")["result"] == "pass"
+
+
+def test_rule1_tiny_validated_sends_are_not_judged(audit):
+    audit.campaigns[30].update(sent=20)
+    hard_bounces(audit, 30, 3)                               # 15% of 20
     assert check(run(list_ids=[20]), "new_batch_hard_rate")["result"] == "pass"
 
 
@@ -391,7 +417,7 @@ def test_unsubscribe_link_required(audit):
 
 def test_attributes_must_render_for_sample_subscribers(audit):
     audit.campaigns[33]["body"] = GOOD_BODY.replace("<p>Hi,</p>", "<p>Hi {{ .Subscriber.Attribs.city }},</p>")
-    audit.db.execute("UPDATE subscribers SET attribs='{\"city\":\"Pune\"}' WHERE id IN (6,7)")
+    audit.db.execute("UPDATE subscribers SET attribs=json_set(attribs,'$.city','Pune') WHERE id IN (6,7)")
     r = check(run(list_ids=[21], campaign_id=33), "attributes_render")
     assert (r["result"], r["value"]) == ("warning", 1)   # subscriber 8 has no city
 
@@ -510,3 +536,97 @@ def test_body_words_skip_small_print_unsubscribe_alt_text_and_footer():
     assert len(server._body_words(body)) == 76            # same as GOOD_BODY
     assert len(server._body_words(GOOD_BODY.replace("<p>Hi,</p>",
                '<p style="font-size:16px">Hi there,</p>'))) == 77   # normal-size text still counts
+
+
+
+# =============================================================================
+# Lessons from the unvalidated batch of Dec 4 (5.6% hard bounces)
+# =============================================================================
+
+
+def test_new_batch_of_unverified_addresses_is_blocked(audit):
+    r = check(run(list_ids=[20]), "mailbox_verified")           # 1-5 were never mailbox-checked
+    assert (r["result"], r["value"]) == ("block", 5) and "100.0%" in r["note"]
+
+
+def test_new_batch_passes_when_verified(audit):
+    audit.db.execute("UPDATE subscribers SET attribs='{\"mailcheck\":{\"status\":\"valid\"}}' WHERE id <= 5")
+    assert check(run(list_ids=[20]), "mailbox_verified")["result"] == "pass"
+
+
+def test_up_to_two_percent_unverified_only_warns(audit):
+    for sid in range(600, 695):                                    # 95 more verified new addresses
+        audit.sub(sid, f"n{sid}@x.com", attribs={"mailcheck": {"status": "valid"}}); audit.member(sid, 20)
+    audit.db.execute("UPDATE subscribers SET attribs='{\"mailcheck\":{\"status\":\"valid\"}}' WHERE id <= 3")
+    r = check(run(list_ids=[20]), "mailbox_verified")              # 2 of 100 unverified = 2%
+    assert (r["result"], r["value"]) == ("warning", 2)
+    audit.sub(700, "n700@x.com", attribs={"mailcheck": {"status": "unknown"}}); audit.member(700, 20)
+    assert check(run(list_ids=[20]), "mailbox_verified")["result"] == "block"   # 3 of 101
+
+
+def test_unverified_follow_up_audience_only_warns(audit):
+    audit.db.execute("UPDATE subscribers SET attribs='{}' WHERE id IN (6,7,8)")
+    r = check(run(list_ids=[21]), "mailbox_verified")              # all mailed before
+    assert r["result"] == "warning"
+
+
+# --- remove_invalid_from_list ------------------------------------------------------
+
+
+@pytest.fixture
+def lists(lm):
+    lm.add_list(1, "ChatGPT users Dec 5 plugin only", tags=["cmo", "gpt", "dec5"])
+    lm.add_list(19, "ChatGPT Users Master (do not send)", tags=["cmo", "gpt", "master"])
+    lm.add_list(45, "mailcheck: invalid (review)", tags=["mailcheck", "do-not-mail", "exclude"])
+    lm.add_list(2, "Sending now", tags=["cmo"])
+    statuses = {1: "invalid", 2: "invalid", 3: "valid", 4: "risky", 5: "unknown"}
+    for sid in range(1, 21):
+        lm.sub(sid, f"p{sid}@x.com", attribs={"mailcheck": {"status": statuses.get(sid, "valid")}})
+        for lid in (1, 19, 2):
+            lm.member(sid, lid)
+    lm.member(1, 45); lm.member(2, 45)
+    return lm
+
+
+def members(lm, lid):
+    return [r[0] for r in lm.db.execute("SELECT subscriber_id FROM subscriber_lists WHERE list_id=? ORDER BY 1", (lid,))]
+
+
+def test_removes_only_invalid_and_only_from_that_list(lists):
+    out = j(server.remove_invalid_from_list(list_ids=[1]))
+    (row,) = out["lists"]
+    assert (row["members_before"], row["removed"], row["members_after"]) == (20, 2, 18)
+    assert members(lists, 1) == list(range(3, 21))                 # risky 4 and unknown 5 stay
+    assert 1 in members(lists, 19) and 1 in members(lists, 45)     # still on master and review lists
+    assert lists.db.execute("SELECT status FROM subscribers WHERE id=1").fetchone()[0] == "enabled"
+    # The only write is a list removal: nothing unsubscribes, blocklists or deletes.
+    assert [(m, p, b["action"], b["target_list_ids"]) for m, p, _, b in lists.writes()] \
+        == [("PUT", "/api/subscribers/lists", "remove", [1])]
+
+
+def test_master_do_not_mail_and_review_lists_are_left_alone(lists):
+    out = j(server.remove_invalid_from_list(list_ids=[19, 45]))
+    assert all("skipped" in r for r in out["lists"]) and lists.writes() == []
+
+
+def test_a_list_that_is_sending_right_now_is_skipped(lists):
+    lists.campaign(9, [2], status="running", started_at="2026-12-10T11:55:00Z", sent=5, to_send=20)
+    out = j(server.remove_invalid_from_list(list_ids=[2]))
+    assert "sending" in out["lists"][0]["skipped"] and lists.writes() == []
+
+
+def test_scheduled_campaign_lists_are_cleaned(lists):
+    lists.campaign(9, [1], status="scheduled", send_at=SEND_AT)
+    assert j(server.remove_invalid_from_list(list_ids=[1]))["lists"][0]["removed"] == 2
+
+
+def test_too_many_invalid_means_stop_and_look(lists):
+    lists.db.execute("UPDATE subscribers SET attribs='{\"mailcheck\":{\"status\":\"invalid\"}}' WHERE id <= 5")
+    out = j(server.remove_invalid_from_list(list_ids=[1]))         # 5 of 20 = 25%
+    assert "over 20%" in out["lists"][0]["skipped"] and lists.writes() == []
+
+
+def test_nothing_to_remove(lists):
+    lists.db.execute("UPDATE subscribers SET attribs='{}'")
+    row = j(server.remove_invalid_from_list(list_ids=[1]))["lists"][0]
+    assert row["removed"] == 0 and lists.writes() == []

@@ -164,8 +164,8 @@ to one of the campaign's lists when it went out", worked out inside listmonk's
 database, and every window is measured back from the planned send time.
 
 `presend_audit` returns pass / warning / block for each rule with its
-numbers: new addresses only go out if the previous send day's real hard
-bounce rate (SES validation drops and soft bounces excluded) is at most 2%;
+numbers: new addresses only go out mailbox-verified, and not after a validated
+send hard-bounced over 5% (SES validation drops and soft bounces excluded);
 follow-up audiences must contain no one who bounced; within a `seq:` sequence
 one send over 2% unsubscribes warns and two in a row block; complaints over
 0.1% (or any on a send under 1,000) block; the daily volume around the send
@@ -181,6 +181,22 @@ the owner: `send_test` records a fingerprint of what it sent, kept on a
 small volume so it survives redeploys, and any edit afterwards voids it.
 Limits are compared on exact fractions, not rounded percentages -- 0.15%
 rounds to 0.1% and would otherwise slip under a 0.1% limit.
+
+Two checks exist because of a real miss. A batch of 428 addresses that had
+never been mailbox-verified went out and hard-bounced at 5.6%, and the gate had
+nothing to say: it warned about addresses known to be invalid or risky, not
+about ones nobody had checked. Now a new batch with more than 2% never-verified
+addresses is blocked. The bounce rule was rewritten around the same lesson, and
+the owner's reasoning: a bounce rate only says something about a send that was
+validated. So the gate judges only prior-day sends whose recipients had a
+mailbox result dated before the send started -- over 5% there blocks new
+batches (validation itself is failing), over 2% warns -- and reports
+unvalidated sends without holding them against the next batch.
+`remove_invalid_from_list` takes addresses that verification found invalid
+off an audience list -- off that list only; nobody is unsubscribed,
+blocklisted or deleted -- and refuses master pools, do-not-mail lists, a list
+that is mid-send, and any list where more than 20% is invalid, because that
+means the list, not the addresses, needs a look.
 
 **Test sends can't become a mailer.** listmonk's test endpoint sends whatever
 subject and body it's handed, to any existing subscriber. `send_test` takes no
@@ -228,6 +244,7 @@ TLS is via Let's Encrypt with automatic renewal.
 | | `send_test` *(saved campaign → configured test address only)* | |
 | `campaign_followup`, `presend_audit`, `campaign_report`, `bounce_breakdown` | | |
 | `get_import_status` | `import_subscribers` *(≤5,000 rows, subscribe-only)* | |
+| | `remove_invalid_from_list` *(invalid addresses only, off that list only)* | |
 | | `create_import_upload`, `import_uploaded_file` *(CSV/ZIP ≤50 MB via one-time link)* | |
 
 ## Running it
@@ -256,7 +273,7 @@ sudo certbot --nginx -d <your-host>
 uv run pytest -q
 ```
 
-256 tests, no network needed. A fake listmonk records every call, so the tests
+271 tests, no network needed. A fake listmonk records every call, so the tests
 prove *which credential* made each request and that nothing is written before
 approval. They cover: no tool can send or schedule (and the refusal reason
 reaches Claude); only pause/unschedule ever load the send credential, and every

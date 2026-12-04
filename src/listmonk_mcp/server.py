@@ -917,6 +917,67 @@ def blocklist_emails(emails: list[str]) -> dict:
     }
 
 
+# --- Invalid addresses come off audience lists ---------------------------------
+
+INVALID_SKIP_TAGS = frozenset({"master", "do-not-mail", "exclude"})
+INVALID_MAX_SHARE = 20.0   # more than this share invalid = something is wrong with the list
+INVALID_MAX_LISTS = 20
+
+
+@mcp.tool(structured_output=False)
+def remove_invalid_from_list(list_ids: list[int]) -> str:
+    """Take mailcheck-invalid subscribers off campaign audience lists (owner's standing rule).
+
+    Removes people whose attribs.mailcheck.status is "invalid" from each given
+    list, and only from that list: nobody is unsubscribed, blocklisted or
+    deleted, and they stay on master pools and the review list. Works on lists
+    of scheduled campaigns too (the send uses the list as it is at send time).
+    Refused per list, with the reason: master / do-not-mail / exclude lists,
+    the review list, a list whose campaign is sending right now, or a list
+    where more than 20% is invalid. Returns, per list, members before and
+    after and how many were removed. "risky" and "unknown" are never removed.
+    """
+    ids = sorted({int(i) for i in list_ids})
+    if not 1 <= len(ids) <= INVALID_MAX_LISTS:
+        raise _fail(f"give 1-{INVALID_MAX_LISTS} list ids", "pass list_ids, e.g. [36]")
+    running = _request("GET", "/api/campaigns", params={"status": "running", "per_page": 100, "no_body": "true"})
+    sending = {l.get("id") for c in running.get("results") or [] if c.get("status") == "running"
+               for l in c.get("lists") or []}
+    invalid_q = f"{_MC}='invalid'"
+    out = []
+    for i in ids:
+        l = _request("GET", f"/api/lists/{i}")
+        name, tags = str(l.get("name", "")).strip(), set(l.get("tags") or [])
+        row: dict[str, Any] = {"id": i, "name": name}
+        if name in DO_NOT_SEND_LIST_NAMES or tags & INVALID_SKIP_TAGS or "do not send" in name.lower():
+            out.append({**row, "skipped": "master, do-not-mail or review list: invalid addresses stay recorded there"})
+            continue
+        if i in sending:
+            out.append({**row, "skipped": "a campaign is sending to this list right now"})
+            continue
+        members = int(_request("GET", "/api/subscribers", params={"list_id": i, "per_page": 1}).get("total", 0))
+        found: list[int] = []
+        while True:  # removal shrinks the result, so always read page 1
+            page = _request("GET", "/api/subscribers", params={"list_id": i, "query": invalid_q, "per_page": 500})
+            total = int(page.get("total", 0))
+            if not found and _over(total, members, INVALID_MAX_SHARE):
+                row["skipped"] = f"{total} of {members} invalid is over {int(INVALID_MAX_SHARE)}%; check the list"
+                break
+            batch = [int(s["id"]) for s in page.get("results") or []]
+            if not batch:
+                break
+            _request("PUT", "/api/subscribers/lists", json={"ids": batch, "action": "remove",
+                                                            "target_list_ids": [i]})
+            found += batch
+            if len(batch) >= total:
+                break
+        if "skipped" not in row:
+            after = int(_request("GET", "/api/subscribers", params={"list_id": i, "per_page": 1}).get("total", 0))
+            row.update({"members_before": members, "removed": len(found), "members_after": after})
+        out.append(row)
+    return _out({"lists": out, "note": "Removed from these lists only. Nobody was unsubscribed, blocklisted or deleted."})
+
+
 # --- Bulk import ---------------------------------------------------------------
 
 IMPORT_ROW_CAP = 5000
@@ -1456,7 +1517,11 @@ CAP_RECENT_HOURS = 72          # nobody gets two campaigns within 72 hours
 CAP_WINDOW_DAYS = 14           # ... or 3+ in 14 days
 CAP_MAX_IN_WINDOW = 3
 RESTING_RUN = 2                # 2 unopened in a row, last within 14 days -> resting
-NEW_BATCH_MAX_HARD_RATE = 2.0  # rule 1
+VALIDATED_SHARE = 98.0         # a send counts as validated when this share was mailbox-checked before it
+VALIDATED_BLOCK_RATE = 5.0     # rule 1: a validated prior-day send over this blocks new batches
+VALIDATED_WARN_RATE = 2.0      # ... and over this warns
+PER_SEND_MIN_SENT = 50         # sends smaller than this are too noisy to judge
+MAX_UNVERIFIED_RATE = 2.0      # a new batch may have at most 2% never-verified addresses
 UNSUB_WARN_RATE = 2.0          # rule 3
 COMPLAINT_MAX_RATE = 0.1       # rule 4
 COMPLAINT_SMALL_LIST = 1000
@@ -1742,7 +1807,8 @@ def _campaign_rates(c: dict[str, Any], until: datetime) -> dict[str, Any]:
                     f"AND sl.list_id IN({_ids_sql(lids)}) AND sl.status='unsubscribed' "
                     f"AND sl.updated_at>={_ts_sql(c['started_at'])} AND sl.updated_at<'{_iso(until)}')") if lids else 0
     split = _bounce_split(int(c["id"]), sent)
-    return {"id": c["id"], "sent": sent, "unsubs": unsubs, "unsub_rate": _pct(unsubs, sent),
+    return {"id": c["id"], "started_at": c["started_at"], "sent": sent, "unsubs": unsubs,
+            "unsub_rate": _pct(unsubs, sent),
             "complaints": split["complaints"], "complaint_rate": _pct(split["complaints"], sent),
             "real_hard": split["real_hard"], "soft": split["soft"], "ses": split["ses_validation_suppressed"]}
 
@@ -1767,8 +1833,11 @@ def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_li
                   include_query: bool = False) -> str:
     """Pre-send gate: pass / warning / block per check, with numbers. Changes nothing.
 
-    Audience: do-not-send lists; rule 1 (new addresses: prior send day's real
-    hard bounce rate <= 2%, SES drops and soft reported apart); rule 2
+    Audience: do-not-send lists; mailbox_verified (a new batch with over 2%
+    never-checked addresses is blocked); rule 1 (new addresses: a prior-day
+    send that WAS validated before sending and still hard-bounced over 5%
+    blocks, over 2% warns; unvalidated sends are not judged; SES drops and soft
+    never count); rule 2
     (previously mailed people who bounced); rule 4 (complaints > 0.1%, or any
     on a send under 1,000); per-person caps (72 h, 3 in 14 days, resting);
     mailcheck, typo domains, role addresses. With campaign_id also: lists
@@ -1823,14 +1892,32 @@ def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_li
         prior_day = [_campaign_rates(c, at) for c in sent_before
                      if _dt(c["started_at"]) > last - timedelta(hours=24)]
 
-    # Rule 1: only when there are new addresses -> prior send day's real hard rate.
+    # Rule 1 (new addresses only). A bounce rate says something only about a send
+    # that was validated: bounces from an unvalidated send are explained by the
+    # missing validation, which mailbox_verified now blocks on its own. So judge
+    # only prior-day sends whose recipients had a real mailbox result before the
+    # send started; over 5% there means validation itself is failing.
     if new and prior_day:
-        sent_n = sum(r["sent"] for r in prior_day)
-        hard, soft, ses = (sum(r[k] for r in prior_day) for k in ("real_hard", "soft", "ses"))
-        rate = _pct(hard, sent_n) or 0.0
-        checks.append(["new_batch_hard_rate", "block" if _over(hard, sent_n, NEW_BATCH_MAX_HARD_RATE) else "pass", rate,
-                       f"{hard}/{sent_n} real hard on {last:%b %-d} ({len(prior_day)} sends); "
-                       f"soft {soft} and SES drops {ses} not counted"])
+        judged, unvalidated = [], []
+        for r in prior_day:
+            start = _iso(r["started_at"])
+            got = (f"EXISTS(SELECT 1 FROM campaign_lists cl JOIN subscriber_lists sl ON sl.list_id=cl.list_id "
+                   f"WHERE cl.campaign_id={int(r['id'])} AND sl.subscriber_id={_SUB}.id AND sl.created_at<='{start}' "
+                   f"AND (sl.status<>'unsubscribed' OR sl.updated_at>'{start}'))")
+            recipients = _count(got)
+            verified = _count(f"{got} AND COALESCE({_MC},'unknown')<>'unknown' "
+                              f"AND SUBSTR({_SUB}.attribs->'mailcheck'->>'checked_at',1,19)<='{start[:19]}'")
+            validated = recipients > 0 and not _over(recipients - verified, recipients, 100 - VALIDATED_SHARE)
+            (judged if validated and r["sent"] >= PER_SEND_MIN_SENT else unvalidated).append(r)
+        rate = lambda r: _pct(r["real_hard"], r["sent"]) or 0.0
+        block = [r for r in judged if _over(r["real_hard"], r["sent"], VALIDATED_BLOCK_RATE)]
+        warned = [r for r in judged if _over(r["real_hard"], r["sent"], VALIDATED_WARN_RATE)]
+        show = lambda rs: ", ".join(f"#{r['id']} {r['real_hard']}/{r['sent']} = {rate(r)}%" for r in rs)
+        note = (f"validated sends on {last:%b %-d}: {show(judged) or 'none'}"
+                + (f"; not validated when sent, so not judged: {show(unvalidated)}" if unvalidated else "")
+                + f"; block over {VALIDATED_BLOCK_RATE}%, warn over {VALIDATED_WARN_RATE}%; soft and SES drops never count")
+        checks.append(["new_batch_hard_rate", "block" if block else "warning" if warned else "pass",
+                       max((rate(r) for r in judged), default=None), note])
     else:
         checks.append(["new_batch_hard_rate", "pass", None, "no new addresses" if not new else "no earlier sends"])
 
@@ -1873,7 +1960,15 @@ def presend_audit(list_ids: list[int], campaign_id: int | None = None, sample_li
     # Address quality.
     mc = {st: _count(f"{sendable_q} AND {_MC}='{st}'") for st in ("invalid", "risky")}
     checks.append(["mailcheck", "warning" if any(mc.values()) else "pass", mc["invalid"] + mc["risky"],
-                   f"invalid {mc['invalid']}, risky {mc['risky']}"])
+                   f"invalid {mc['invalid']}, risky {mc['risky']}"
+                   + ("; remove_invalid_from_list takes the invalid ones off" if mc["invalid"] else "")])
+    # Never mailbox-checked ("unknown" or no result at all). A batch of new
+    # addresses that nobody verified is how a 5%+ hard-bounce send happens.
+    unverified = _count(f"{sendable_q} AND COALESCE({_MC},'unknown')='unknown'")
+    unverified_block = bool(new) and _over(unverified, sendable, MAX_UNVERIFIED_RATE)
+    checks.append(["mailbox_verified", "block" if unverified_block else "warning" if unverified else "pass",
+                   unverified, f"{_pct(unverified, sendable) or 0.0}% of the audience never had a mailbox check"
+                   + (f"; over {MAX_UNVERIFIED_RATE}% blocks a new batch" if unverified_block else "")])
     typo_page = _request("GET", "/api/subscribers", params={
         "query": f"{sendable_q} AND {_TYPO}", "per_page": max(1, min(sample_limit, 20))})
     typos = int(typo_page.get("total", 0))

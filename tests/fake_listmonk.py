@@ -176,6 +176,12 @@ class FakeListmonk:
                     self.db.execute("INSERT OR IGNORE INTO subscriber_lists VALUES (?,?,?,?,?)",
                                     (sid, lid, body["status"], "2026-12-09T00:00:00Z", "2026-12-09T00:00:00Z"))
             return True
+        if method == "PUT" and path == "/api/subscribers/lists":
+            assert body["action"] == "remove", "only removal is ever used on this endpoint"
+            for sid in body["ids"]:
+                for lid in body["target_list_ids"]:
+                    self.db.execute("DELETE FROM subscriber_lists WHERE subscriber_id=? AND list_id=?", (sid, lid))
+            return True
         if method == "GET" and re.fullmatch(r"/api/templates/\d+", path):
             return self.templates[int(path.rsplit("/", 1)[1])]
         if method == "GET" and path == "/api/bounces":
